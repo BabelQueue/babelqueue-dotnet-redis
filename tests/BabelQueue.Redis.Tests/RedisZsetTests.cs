@@ -284,19 +284,56 @@ public sealed class RedisZsetTests
     }
 
     [Fact]
-    public async Task NonConformantEnvelopeIsDeadLetteredAsAPoisonRecordAndNeverAcked()
+    public async Task SupportedVersionButNonConformantEnvelopeIsDeadLetteredAsAPoisonRecordAndNeverAcked()
     {
-        const string raw = "{\"not\":\"an envelope\"}";
+        // meta.schema_version is 1 (so the reserve gate lets it through) but there is no data: Accepts() rejects it.
+        const string raw = "{\"job\":\"urn:babel:orders:created\",\"trace_id\":\"t-1\",\"meta\":{\"schema_version\":1},\"attempts\":0}";
         var db = Reserving(Delivered(raw, raw + " "));
         var warnings = new List<string>();
+        var called = false;
 
-        await Consumer(db, null, Zset(o => o.OnWarning = warnings.Add)).PollAsync();
+        await Consumer(db, (_, _, _, _) => { called = true; return Task.CompletedTask; }, Zset(o => o.OnWarning = warnings.Add)).PollAsync();
 
+        Assert.False(called);
         var dlq = Assert.Single(db.Of(RedisScripts.ZsetDeadLetter));
         RedisConsumerTests.AssertSpliced(raw, (string)dlq.Values[1]!);
         RedisConsumerTests.AssertPoisonBlock((string)dlq.Values[1]!, "orders");
         Assert.Empty(db.SortedRemoves);
         Assert.Equal(new[] { "non-conformant envelope moved to the dead-letter list" }, warnings);
+    }
+
+    // error-handling.md section 7 / message-envelope.md section 8 rule 2: a body whose meta.schema_version is not 1 is
+    // poison at reservation (version 2, member missing, null, or no meta at all) - dead-lettered raw, handler never called.
+    public static TheoryData<string> VersionlessBodies => new()
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":\"t-1\",\"data\":{},\"meta\":{\"id\":\"i\",\"queue\":\"orders\",\"lang\":\"php\",\"schema_version\":2,\"created_at\":1},\"attempts\":0}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":\"t-1\",\"data\":{},\"meta\":{\"id\":\"i\",\"queue\":\"orders\",\"lang\":\"php\",\"created_at\":1},\"attempts\":0}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":\"t-1\",\"data\":{},\"meta\":{\"id\":\"i\",\"queue\":\"orders\",\"lang\":\"php\",\"schema_version\":null,\"created_at\":1},\"attempts\":0}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":\"t-1\",\"data\":{},\"attempts\":0}",
+    };
+
+    [Theory]
+    [MemberData(nameof(VersionlessBodies))]
+    public async Task UnsupportedSchemaVersionIsPoisonDeadLetteredRawAndNeverReachesTheHandler(string raw)
+    {
+        var db = Reserving(Delivered(raw));
+        var warnings = new List<string>();
+        var errors = 0;
+        var called = false;
+
+        await Consumer(
+            db,
+            (_, _, _, _) => { called = true; return Task.CompletedTask; },
+            Zset(o => { o.OnWarning = warnings.Add; o.OnError = (_, _, _) => errors++; })).PollAsync();
+
+        Assert.False(called);
+        Assert.Equal(0, errors);
+        var dlq = Assert.Single(db.Of(RedisScripts.ZsetDeadLetter));
+        RedisConsumerTests.AssertSpliced(raw, (string)dlq.Values[1]!);
+        RedisConsumerTests.AssertPoisonBlock((string)dlq.Values[1]!, "orders");
+        Assert.Empty(db.Of(RedisScripts.ZsetRelease));
+        Assert.Empty(db.SortedRemoves);
+        Assert.Equal(new[] { "poison element moved to the dead-letter list" }, warnings);
     }
 
     [Fact]

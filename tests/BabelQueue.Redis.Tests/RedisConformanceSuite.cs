@@ -25,7 +25,7 @@ internal static class RedisConformanceSuite
     {
         "delayed_score", "migrate", "reserve", "pcall_poison", "release",
         "processing_sweep", "processing_token", "late_ack", "identical_copies", "retry_after_null",
-        "lrem_count", "malformed_member", "orphan", "legacy_release_gate", "legacy_dlq_gate",
+        "lrem_count", "malformed_member", "orphan", "legacy_release_gate", "legacy_dlq_gate", "dlq_key", "legacy_dlq_key",
     };
 
     private static readonly Lazy<JsonElement> Manifest = new(() =>
@@ -146,7 +146,7 @@ internal static class RedisConformanceSuite
 
         double now = 0;
         var queue = new RedisQueue(db, queueName, layout, RedisQueue.DefaultKeyPrefix, ":processing", retryAfter, batch, () => now);
-        var keys = new[] { queue.Ready, queue.Delayed, queue.Reserved, queue.Notify, queue.Processing, queue.Deadlines, queue.DeadLetter, queue.DeadLetterNotify }
+        var keys = new[] { queue.Ready, queue.Delayed, queue.Reserved, queue.Notify, queue.Processing, queue.Deadlines, queue.DeadLetter, queue.DeadLetterNotify, DlqNotifyKey(queue, queueName), OtherLayoutDlqKey(queue, queueName), DlqKey(queue, queueName) }
             .Where(k => k.Length > 0).Select(k => (RedisKey)k).ToArray();
 
         try
@@ -189,6 +189,8 @@ internal static class RedisConformanceSuite
                         await queue.AckAsync(Resolve(step.GetProperty("reservation"), reservations));
                         break;
                     case "dead_letter":
+                        // The DLQ is the transport's DEFAULT one (ADR-0043): the queue is built above with no
+                        // explicit dead-letter key, so it writes `<prefix><queue>.dlq` (zset) or `<queue>.dlq` (legacy).
                         var target = Resolve(step.GetProperty("reservation"), reservations);
                         await queue.DeadLetterAsync(target, target.HandlerBody);
                         break;
@@ -200,7 +202,7 @@ internal static class RedisConformanceSuite
                 {
                     try
                     {
-                        await VerifyAsync(db, queue, expect, reserved, outcome);
+                        await VerifyAsync(db, queue, queueName, expect, reserved, outcome);
                     }
                     catch (ConformanceFailure e)
                     {
@@ -214,6 +216,21 @@ internal static class RedisConformanceSuite
             await db.KeyDeleteAsync(keys);
         }
     }
+
+    // The DLQ keys below are literal on purpose (broker-bindings.md section 1.1, ADR-0043): they must not be
+    // derived from RedisQueue's own key properties, or a drifting derivation would pass its own assert.
+    private const string ZsetPrefix = "queues:";
+
+    // The default DLQ list of the case's layout: `queues:<queue>.dlq` (zset) or the bare `<queue>.dlq` (legacy).
+    private static string DlqKey(RedisQueue queue, string queueName) =>
+        queue.Layout == RedisLayout.Zset ? ZsetPrefix + queueName + ".dlq" : queueName + ".dlq";
+
+    // The DLQ wake-up list: only the zset layout writes one; the legacy `<queue>.dlq:notify` must stay absent.
+    private static string DlqNotifyKey(RedisQueue queue, string queueName) => DlqKey(queue, queueName) + ":notify";
+
+    // The DLQ key the other layout would use; it must stay empty.
+    private static string OtherLayoutDlqKey(RedisQueue queue, string queueName) =>
+        queue.Layout == RedisLayout.Zset ? queueName + ".dlq" : ZsetPrefix + queueName + ".dlq";
 
     private static RedisReservation Resolve(JsonElement reference, Dictionary<string, RedisReservation> named)
     {
@@ -304,7 +321,7 @@ internal static class RedisConformanceSuite
     private static double Score(JsonElement score) =>
         score.ValueKind == JsonValueKind.String && score.GetString() == "+inf" ? double.PositiveInfinity : score.GetDouble();
 
-    private static async Task VerifyAsync(IDatabase db, RedisQueue queue, JsonElement expect, RedisReservation? reserved, string outcome)
+    private static async Task VerifyAsync(IDatabase db, RedisQueue queue, string queueName, JsonElement expect, RedisReservation? reserved, string outcome)
     {
         foreach (var property in expect.EnumerateObject())
         {
@@ -329,7 +346,13 @@ internal static class RedisConformanceSuite
                     Require(await db.ListLengthAsync(queue.Ready) == property.Value.GetInt64(), $"ready length {await db.ListLengthAsync(queue.Ready)}");
                     break;
                 case "dlq_count":
-                    Require(await db.ListLengthAsync(queue.DeadLetter) == property.Value.GetInt64(), $"dead-letter length {await db.ListLengthAsync(queue.DeadLetter)}");
+                    Require(await db.ListLengthAsync(DlqKey(queue, queueName)) == property.Value.GetInt64(), $"dead-letter length {await db.ListLengthAsync(DlqKey(queue, queueName))}");
+                    break;
+                case "dlq_notify_count":
+                    Require(await db.ListLengthAsync(DlqNotifyKey(queue, queueName)) == property.Value.GetInt64(), $"dead-letter notify length {await db.ListLengthAsync(DlqNotifyKey(queue, queueName))}");
+                    break;
+                case "other_layout_dlq_count":
+                    Require(await db.ListLengthAsync(OtherLayoutDlqKey(queue, queueName)) == property.Value.GetInt64(), "the other layout's dead-letter list is not empty");
                     break;
                 case "notify":
                     Require(await db.ListLengthAsync(queue.Notify) == property.Value.GetInt64(), $"notify length {await db.ListLengthAsync(queue.Notify)}");

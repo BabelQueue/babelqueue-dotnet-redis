@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json;
 using StackExchange.Redis;
 
 namespace BabelQueue.Redis;
@@ -200,8 +201,35 @@ internal sealed class RedisQueue
         var pair = (RedisResult[])result!;
         RedisValue job = (RedisValue)pair[0];
         RedisValue reserved = (RedisValue)pair[1];
-        var poison = job == reserved;
+        var poison = job == reserved || !SchemaVersionSupported(job);
         return new RedisReservation(job, reserved, token: null, poison, poison ? 1 : RedisReleaseBody.ReportedAttempts(job.ToString()));
+    }
+
+    /// <summary>
+    /// Whether the element's <c>meta.schema_version</c> is the one this SDK supports (message-envelope §8 rule 2,
+    /// error-handling §7). A body with no <c>meta</c>, a <c>meta</c> without the member, or a <c>null</c> one reads as
+    /// 0 in the codec and is as unsupported as an explicit <c>2</c>: such an element is poison and is dead-lettered raw
+    /// in every configuration, never handed to a handler. The reserve Lua still decodes and re-encodes it (attempts + 1).
+    /// </summary>
+    private static bool SchemaVersionSupported(RedisValue body)
+    {
+        // Reads only meta.schema_version (no full decode: no data materialisation, no duplicate forbidden-key warnings
+        // from the consumer's own decode), with the codec's semantics: a JSON number that fits an int, else absent.
+        try
+        {
+            using var document = JsonDocument.Parse(body.ToString());
+            return document.RootElement is { ValueKind: JsonValueKind.Object } root
+                && root.TryGetProperty("meta", out var meta)
+                && meta.ValueKind == JsonValueKind.Object
+                && meta.TryGetProperty("schema_version", out var version)
+                && version.ValueKind == JsonValueKind.Number
+                && version.TryGetInt32(out var value)
+                && value == EnvelopeCodec.SchemaVersion;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private async Task<RedisReservation?> ReserveLegacyAsync()
