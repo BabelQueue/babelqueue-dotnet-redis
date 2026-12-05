@@ -17,7 +17,7 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ### Changed
 
-- Vendored conformance suite updated to v1.12.0 (the four `redis_layout` `reserve` poison cases `schema-version-2-is-poison`, `schema-version-missing-is-poison`, `schema-version-null-is-poison` and `meta-missing-is-poison` are new; the other additions are scoped to other bindings). CI pins `BQ_CONFORMANCE_VERSION` 1.12.0 (`fetch.sh` is unchanged, so `BQ_FETCH_SH_SHA256` stays).
+- Vendored conformance suite updated to v1.12.0 (the four `redis_layout` `reserve` poison cases `schema-version-2-is-poison`, `schema-version-missing-is-poison`, `schema-version-null-is-poison` and `meta-missing-is-poison` are new; the `redis_layout.dlq_key` (zset) and `legacy_dlq_key` (legacy) blocks, ADR-0043, are new too and this package's runner asserts both; the other additions are scoped to other bindings). CI pins `BQ_CONFORMANCE_VERSION` 1.12.0 (`fetch.sh` is unchanged, so `BQ_FETCH_SH_SHA256` stays).
 
 ## [1.4.0] - 2026-11-11
 
