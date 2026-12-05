@@ -134,6 +134,39 @@ public sealed class RedisLiveTests : IDisposable
     }
 
     [LiveFact]
+    public async Task ZsetVersionlessBodiesArePoisonDeadLetteredRawEvenWithoutAnUnknownUrnHook()
+    {
+        var bodies = new[]
+        {
+            Body().Replace("\"schema_version\":1", "\"schema_version\":2", StringComparison.Ordinal),
+            Body().Replace("\"schema_version\":1,", string.Empty, StringComparison.Ordinal),
+            Body().Replace("\"schema_version\":1", "\"schema_version\":null", StringComparison.Ordinal),
+            "{\"job\":\"" + Urn + "\",\"trace_id\":\"t-1\",\"data\":{},\"attempts\":0}",
+        };
+        foreach (var body in bodies)
+        {
+            Assert.NotEqual(Body(), body);
+            await _db.ListRightPushAsync("queues:" + _queue, body);
+            await _db.ListRightPushAsync("queues:" + _queue + ":notify", "1");
+        }
+
+        var seen = new List<(Envelope, string)>();
+        var consumer = Zset(Collect(seen));
+
+        Assert.Equal(4, await consumer.PollAsync());
+
+        Assert.Empty(seen);
+        Assert.Equal(0, await _db.SortedSetLengthAsync("queues:" + _queue + ":reserved"));
+        var dead = (await _db.ListRangeAsync("queues:" + _queue + ".dlq")).Select(v => (string)v!).ToList();
+        Assert.Equal(bodies.Length, dead.Count);
+        for (var i = 0; i < bodies.Length; i++)
+        {
+            RedisConsumerTests.AssertSpliced(bodies[i], dead[i]);
+            RedisConsumerTests.AssertPoisonBlock(dead[i], _queue);
+        }
+    }
+
+    [LiveFact]
     public async Task ZsetReleaseKeepsEveryFieldAndOnlyBumpsAttempts()
     {
         var raw = Body(extra: "\"extra_obj\":{},\"extra_arr\":[],\"big\":123456789012345,\"ratio\":1.5,\"nothing\":null,\"flag\":true,\"label\":\"x\",\"nested\":{\"a\":[1,2,{}]}");

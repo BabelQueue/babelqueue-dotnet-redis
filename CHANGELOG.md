@@ -9,6 +9,16 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-05
+
+### Fixed
+
+- **Zset layout: a body whose `meta.schema_version` is not `1` is poison at reservation** (error-handling section 7, message-envelope section 8 rule 2). An element with an explicit unsupported version, a `meta` without `schema_version`, a `null` one, or no `meta` at all used to be reported as delivered by the reserve step; it is now classified as poison, dead-lettered raw (ADR-0035 record, `reason: poison`) in every configuration, and never reaches a handler or `OnError`. The reserve Lua is unchanged (it still decodes and re-encodes with `attempts + 1`). A body that carries `schema_version: 1` but is otherwise non-conformant still takes the existing rejected-envelope path. No wire change (`schema_version: 1`); no new `BabelQueue.Core` requirement.
+
+### Changed
+
+- Vendored conformance suite updated to v1.12.0 (the four `redis_layout` `reserve` poison cases `schema-version-2-is-poison`, `schema-version-missing-is-poison`, `schema-version-null-is-poison` and `meta-missing-is-poison` are new; the other additions are scoped to other bindings). CI pins `BQ_CONFORMANCE_VERSION` 1.12.0 (`fetch.sh` is unchanged, so `BQ_FETCH_SH_SHA256` stays).
+
 ## [1.4.0] - 2026-11-11
 
 ### Added

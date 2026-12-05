@@ -116,9 +116,13 @@ Messages that cannot be routed (both layouts):
   scripts as a poison element). Legacy keeps the `traceparent` header frame around the DLQ record; the zset
   layout stores the bare record. It no longer loops. If the reservation already expired, nothing is written
   and `OnWarning` reports `reservation expired`.
-- A non-conformant envelope (`Accepts == false`, e.g. an unsupported `schema_version`) invokes `OnError` and is
-  dead-lettered **byte for byte** (it is never parsed or re-encoded, so no `dead_letter` block is added),
-  exactly like a poison element; the reservation is removed atomically.
+- A non-conformant envelope (`Accepts == false`) invokes `OnError` and is dead-lettered **byte for byte** (it is
+  never parsed or re-encoded, so no `dead_letter` block is added), exactly like a poison element; the
+  reservation is removed atomically. On the **legacy** layout this includes a body whose `meta.schema_version`
+  is not `1`. On the **zset** layout such a body (an explicit other value, a `meta` without the member, a `null`
+  one, or no `meta` at all) is poison already at reservation (error-handling section 7): it is dead-lettered
+  raw in every configuration, `OnError` is **not** invoked for it, `OnWarning` reports
+  `poison element moved to the dead-letter list` and `DeadLetterObserver` is told (`reason: poison`).
 - An `OnUnknownUrn` hook takes precedence: it runs, then the message is acked and **not** dead-lettered. There
   is no switch to turn the Redis DLQ off (a poison element is always dead-lettered too); point `DeadLetterKey`
   at the queue you want.
