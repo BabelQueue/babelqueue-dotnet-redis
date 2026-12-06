@@ -9,6 +9,22 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-05
+
+Implements ADR-0044 (the DLQ-off fate) for the Redis consumer. The envelope stays at `schema_version: 1`; nothing changes on the wire and no new `BabelQueue.Core` requirement.
+
+### Added
+
+- **`RedisConsumerOptions.MaxTries`** (default 3, the total number of deliveries; below 1 is an `ArgumentOutOfRangeException`). A handler that keeps throwing is no longer retried without end: the delivery that reaches the cap is dead-lettered with `dead_letter.reason: "failed"` (the record carries the counted `attempts`, `error` and `exception`; the `DeadLetterObserver` is told `failed`). The count is the stored `attempts` + 1 in both layouts (the zset reserve script already adds it; on the legacy layout a failed delivery returns with `attempts` raised by one, see Changed).
+- **`RedisConsumerOptions.DeadLetterEnabled`** (default `true`, behaviour unchanged). With `false` an exhausted message (`reason=exhausted`) and an unmapped URN with no `OnUnknownUrn` hook (`reason=dead_letter_disabled`, the fixed `dead_letter` strategy) are a **terminal drop**: the reservation is acked through the gated script, nothing is written to the DLQ and exactly one warning (`BabelQueue: terminal drop, the dead-letter queue is off: reason=... meta_id=... trace_id=... queue=... attempts=...`) goes to `OnWarning`, or to standard error when no hook is set, so a drop is never silent. A reservation that had already expired is not dropped (only `reservation expired` is reported). A poison element is still dead-lettered in every configuration (ADR-0037 decision 5).
+
+### Changed
+
+- **Legacy layout: a failed delivery is counted and delayed (re-armed).** A handler failure below `MaxTries` re-arms the reservation in place (new `LegacyRearm` script, behind the same gate as ack/release/DLQ): the held element becomes the body carrying `attempts + 1` (every other key kept byte for byte, the `traceparent` header frame kept) under a new token and a new deadline `floor(now) + delay`, so the sweep returns it after the delay and a transient error no longer uses up its tries within milliseconds. `delay` is the first **positive** of `ReleaseDelay`, the new optional `RetryBackoff` (`RetryBackoffPolicy`, `d(n)` for the counted attempt; a backoff that yields 0 is skipped, not taken as "no wait") and `RetryAfter`, measured from the failure, not from the reserve. `Leave` and `RedisFailureAction.Release` behave the same here; with no positive delay at all (`RetryAfter` null or zero, no `ReleaseDelay`, no or zero backoff) the `attempts + 1` body goes straight back on the ready list, so nothing is parked on `+inf` and nothing is returned unchanged. An explicit `release(delay=0)` (conformance `legacy_release_gate`) still returns the element to ready at once. A crashed worker's reservation is still recovered byte for byte with no increment (the sweep is unchanged). A handler that throws therefore sees `attempts` 0, 1, 2 on redelivery instead of 0 every time. The zset layout: `Leave` still waits for `RetryAfter`; `Release` now also honours `RetryBackoff` when `ReleaseDelay` is zero.
+- **`RedisConsumerOptions.RetryBackoff`** (`BabelQueue.RetryBackoffPolicy?`, default `null` = none), and `ReleaseDelay` now applies to the legacy layout too (re-arm delay).
+- XML docs of `RedisFailureAction`, `OnError`, `DeadLetterObserver` (now also told `failed`) and `ReleaseDelay` describe the new behaviour.
+- Vendored conformance suite updated to v1.13.0 (new blocks `redis_layout.dlq_disabled` and `legacy_dlq_disabled`, driven through a new `terminal` op that runs the real consumer path with the DLQ off; the `fail` row of each is reported as `skip` citing ADR-0044, this consumer having no unknown-URN strategy option). CI pins `BQ_CONFORMANCE_VERSION` 1.13.0 (`fetch.sh` is unchanged, so `BQ_FETCH_SH_SHA256` stays).
+
 ## [1.4.1] - 2026-12-05
 
 ### Fixed

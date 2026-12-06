@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -33,9 +34,10 @@ namespace BabelQueue.Redis;
 /// and their reservation is acked in the same script.
 /// </para>
 /// <para>
-/// The loop never stops on a bad message — observe it via the option hooks. A handler that keeps failing on a
-/// message that is released or recovered will redeliver it indefinitely; bound it with the handler or move it
-/// aside with <see cref="RedisConsumerOptions.OnError"/>.
+/// The loop never stops on a bad message — observe it via the option hooks. A handler that keeps failing is
+/// bounded by <see cref="RedisConsumerOptions.MaxTries"/> (default 3, ADR-0044): the failing delivery that reaches it is
+/// dead-lettered (<c>reason: failed</c>) or, with <see cref="RedisConsumerOptions.DeadLetterEnabled"/> off, dropped with
+/// one warning. An unmapped URN with no hook is dead-lettered, or dropped with a warning when the dead-letter list is off.
 /// </para>
 /// </remarks>
 public sealed class RedisConsumer
@@ -77,6 +79,11 @@ public sealed class RedisConsumer
         _queue = queue;
         _handlers = handlers;
         _options = options ?? new RedisConsumerOptions();
+        if (_options.MaxTries < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), _options.MaxTries, "MaxTries must be at least 1.");
+        }
+
         _engine = new RedisQueue(
             database,
             queue,
@@ -153,7 +160,8 @@ public sealed class RedisConsumer
         }
     }
 
-    private async Task HandleAsync(RedisReservation reservation, CancellationToken cancellationToken)
+    /// <summary>Routes one reservation (the code a worker runs after the reserve); internal so the conformance runner drives the real path.</summary>
+    internal async Task HandleAsync(RedisReservation reservation, CancellationToken cancellationToken)
     {
         if (reservation.IsPoison)
         {
@@ -211,6 +219,13 @@ public sealed class RedisConsumer
                 var error = new UnknownUrnException(urn);
                 _options.OnError?.Invoke(error, envelope, body);
 
+                if (!_options.DeadLetterEnabled)
+                {
+                    // ADR-0044 decision 6: the fixed dead_letter strategy with the dead-letter list off is a terminal drop.
+                    await DropAsync(reservation, "dead_letter_disabled", envelope, CountedAttempts(reservation, envelope)).ConfigureAwait(false);
+                    return;
+                }
+
                 // error-handling.md section 6: an unroutable message is dead-lettered (reason unknown_urn), not
                 // left to lapse and redeliver forever.
                 await DeadLetterAsync(
@@ -233,16 +248,181 @@ public sealed class RedisConsumer
 #pragma warning restore CA1031
         {
             _options.OnError?.Invoke(error, envelope, body);
-            if (_options.OnHandlerFailure == RedisFailureAction.Release)
-            {
-                await ReleaseAsync(reservation).ConfigureAwait(false);
-            }
-
-            // Leave: the element stays reserved and is recovered after RetryAfter.
+            await HandlerFailedAsync(reservation, envelope, body, headers, error).ConfigureAwait(false);
             return;
         }
 
         await AckAsync(reservation).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The counted attempt of a delivery (ADR-0036 decision 8): the stored <c>attempts</c> + 1. The zset reserve script already
+    /// added the one (<see cref="RedisReservation.Attempts"/>); a legacy reserve does not touch the body.
+    /// </summary>
+    private int CountedAttempts(RedisReservation reservation, Envelope envelope)
+        => _engine.Layout == RedisLayout.Zset ? reservation.Attempts : envelope.Attempts + 1;
+
+    /// <summary>
+    /// A handler threw (ADR-0044 decision 3). At <see cref="RedisConsumerOptions.MaxTries"/> the message ends: dead-lettered
+    /// (<c>reason: failed</c>), or a terminal drop (<c>exhausted</c>) with the dead-letter list off. Below it the configured
+    /// <see cref="RedisFailureAction"/> applies; on the legacy layout the retry is counted (<c>attempts + 1</c>) and delayed
+    /// (the reservation is re-armed with a new deadline, see <see cref="RetryDelay"/>).
+    /// </summary>
+    private async Task HandlerFailedAsync(
+        RedisReservation reservation,
+        Envelope envelope,
+        string body,
+        IReadOnlyDictionary<string, string> headers,
+        Exception error)
+    {
+        var counted = CountedAttempts(reservation, envelope);
+        if (counted >= _options.MaxTries)
+        {
+            if (!_options.DeadLetterEnabled)
+            {
+                await DropAsync(reservation, "exhausted", envelope, counted).ConfigureAwait(false);
+                return;
+            }
+
+            await DeadLetterAsync(
+                reservation,
+                FailedRecord(envelope, headers, error, reservation, counted),
+                "exhausted message moved to the dead-letter list",
+                "failed",
+                envelope.Meta?.Queue ?? string.Empty).ConfigureAwait(false);
+            return;
+        }
+
+        var delay = RetryDelay(counted);
+        if (_engine.Layout == RedisLayout.Legacy)
+        {
+            // Legacy has no delayed set (broker-bindings 1.7 "A failed handler: counted and delayed"): the reservation is
+            // re-armed with attempts + 1 and a new deadline floor(now) + delay, for Leave and Release alike. Without any
+            // delay (RetryAfter = null, no ReleaseDelay, no backoff) the counted body goes straight back to ready; the
+            // element is never parked on +inf and never returned unchanged.
+            var retry = RetryBody(envelope, body, headers);
+            var done = delay > TimeSpan.Zero
+                ? await _engine.RearmAsync(reservation, retry, delay).ConfigureAwait(false)
+                : await _engine.ReleaseAsync(reservation, TimeSpan.Zero, retry).ConfigureAwait(false);
+            if (!done)
+            {
+                _options.OnWarning?.Invoke(RedisQueue.ExpiredWarning);
+            }
+
+            return;
+        }
+
+        // Zset + Release: parked on :delayed at the delay (attempts + 1). Zset + Leave: the element stays reserved (its
+        // :reserved member already carries attempts + 1) and is recovered after RetryAfter.
+        if (_options.OnHandlerFailure == RedisFailureAction.Release
+            && !await _engine.ReleaseAsync(reservation, delay).ConfigureAwait(false))
+        {
+            _options.OnWarning?.Invoke(RedisQueue.ExpiredWarning);
+        }
+    }
+
+    /// <summary>
+    /// The wait before a failed delivery below the cap is tried again: <see cref="RedisConsumerOptions.ReleaseDelay"/> when
+    /// positive, else the configured <see cref="RedisConsumerOptions.RetryBackoff"/> <c>d(n)</c> for the counted attempt when that is
+    /// positive, else on the legacy layout <see cref="RedisConsumerOptions.RetryAfter"/> when positive, else zero. The first
+    /// positive value wins; a zero, unset or non-finite step is skipped, so a backoff that yields 0 still falls through to
+    /// <c>RetryAfter</c>.
+    /// </summary>
+    private TimeSpan RetryDelay(int counted)
+    {
+        // First positive value wins; a zero (or unset, or non-finite) step is skipped (broker-bindings 1.7).
+        var seconds = Positive(_options.ReleaseDelay.TotalSeconds);
+        if (seconds == 0 && _options.RetryBackoff is { } backoff)
+        {
+            seconds = Positive(backoff.DelaySeconds(Math.Max(1, counted)));
+        }
+
+        if (seconds == 0 && _engine.Layout == RedisLayout.Legacy && _options.RetryAfter is { } lease)
+        {
+            seconds = Positive(lease.TotalSeconds);
+        }
+
+        return seconds > 0 ? TimeSpan.FromSeconds(Math.Min(seconds, TimeSpan.MaxValue.TotalSeconds / 2)) : TimeSpan.Zero;
+    }
+
+    private static double Positive(double seconds) => double.IsFinite(seconds) && seconds > 0 ? seconds : 0;
+
+    /// <summary>
+    /// The legacy element a failed delivery goes back with: the body with only <c>attempts</c> raised (every other key kept as is),
+    /// re-framed with its headers. A body whose <c>attempts</c> cannot be rewritten in place is re-encoded from the decoded
+    /// envelope instead, so the retry is still counted.
+    /// </summary>
+    private static RedisValue RetryBody(Envelope envelope, string body, IReadOnlyDictionary<string, string> headers)
+    {
+        string bumped;
+        try
+        {
+            bumped = RedisReleaseBody.Build(body);
+        }
+        catch (BabelQueueException)
+        {
+            bumped = EnvelopeCodec.Encode(envelope with { Attempts = envelope.Attempts + 1 });
+        }
+
+        return RedisFrame.FrameValue(bumped, headers);
+    }
+
+    /// <summary>
+    /// The DLQ record of an exhausted message (ADR-0009): the envelope with the counted attempts plus the additive
+    /// <c>dead_letter</c> block (<c>reason: failed</c>). On the legacy layout the header frame is carried over; if the record
+    /// cannot be built the raw element is dead-lettered instead — the message is never lost.
+    /// </summary>
+    private RedisValue FailedRecord(
+        Envelope envelope,
+        IReadOnlyDictionary<string, string> headers,
+        Exception error,
+        RedisReservation reservation,
+        int counted)
+    {
+        try
+        {
+            var dead = DeadLetters.Annotate(
+                envelope with { Attempts = counted },
+                "failed",
+                _queue,
+                attempts: counted,
+                error: error.Message,
+                exception: error.GetType().FullName);
+            var encoded = EnvelopeCodec.Encode(dead);
+            return _engine.Layout == RedisLayout.Legacy ? RedisFrame.FrameValue(encoded, headers) : encoded;
+        }
+#pragma warning disable CA1031 // A record that cannot be built must not strand the message.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return reservation.HandlerBody;
+        }
+    }
+
+    /// <summary>
+    /// The terminal drop (ADR-0044): acks the reservation, writes nothing to the dead-letter list and emits exactly one warning
+    /// record (<c>reason</c>, <c>meta_id</c>, <c>trace_id</c>, <c>queue</c>, <c>attempts</c>). A reservation that had already
+    /// expired is not ours to finish: only the "reservation expired" warning is raised then.
+    /// </summary>
+    private async Task DropAsync(RedisReservation reservation, string reason, Envelope envelope, int attempts)
+    {
+        if (!await _engine.AckAsync(reservation).ConfigureAwait(false))
+        {
+            _options.OnWarning?.Invoke(RedisQueue.ExpiredWarning);
+            return;
+        }
+
+        var record = string.Create(
+            CultureInfo.InvariantCulture,
+            $"BabelQueue: terminal drop, the dead-letter queue is off: reason={reason} meta_id={envelope.Meta?.Id} trace_id={envelope.TraceId} queue={_queue} attempts={attempts}");
+        if (_options.OnWarning is { } warn)
+        {
+            warn(record);
+        }
+        else
+        {
+            Console.Error.WriteLine(record);
+        }
     }
 
     private Task DeadLetterPoisonAsync(RedisReservation reservation)
@@ -385,14 +565,6 @@ public sealed class RedisConsumer
     private async Task AckAsync(RedisReservation reservation)
     {
         if (!await _engine.AckAsync(reservation).ConfigureAwait(false))
-        {
-            _options.OnWarning?.Invoke(RedisQueue.ExpiredWarning);
-        }
-    }
-
-    private async Task ReleaseAsync(RedisReservation reservation)
-    {
-        if (!await _engine.ReleaseAsync(reservation, _options.ReleaseDelay).ConfigureAwait(false))
         {
             _options.OnWarning?.Invoke(RedisQueue.ExpiredWarning);
         }

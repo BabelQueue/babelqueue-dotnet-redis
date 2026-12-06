@@ -23,6 +23,7 @@ public sealed class RedisConsumerTests
             .Queue(RedisScripts.LegacyReserve, bodies.Select(ScriptDb.Text).ToArray())
             .On(RedisScripts.LegacyAck, _ => ScriptDb.Integer(1))
             .On(RedisScripts.LegacyRelease, _ => ScriptDb.Integer(1))
+            .On(RedisScripts.LegacyRearm, _ => ScriptDb.Integer(1))
             .On(RedisScripts.LegacyDeadLetter, _ => ScriptDb.Integer(1))
             .On(RedisScripts.LegacySweep, _ => ScriptDb.Integer(0));
 
@@ -152,30 +153,114 @@ public sealed class RedisConsumerTests
         Assert.Equal(4, attempts);
     }
 
+    private static BabelHandler Boom => (_, _, _, _) => throw new InvalidOperationException("boom");
+
     [Fact]
-    public async Task ThrowingHandlerLeavesReservedAndReportsOnError()
+    public async Task ThrowingHandlerRearmsTheReservationWithAttemptsPlusOneAndReportsOnError()
     {
         var db = Reserving(Envelope());
         Exception? captured = null;
         var options = new RedisConsumerOptions { OnError = (e, _, _) => captured = e };
 
-        await Consumer(db, Handlers((_, _, _, _) => throw new InvalidOperationException("boom")), options).PollAsync();
+        await Consumer(db, Handlers(Boom), options).PollAsync();
 
         Assert.IsType<InvalidOperationException>(captured);
         Assert.Empty(db.Of(RedisScripts.LegacyAck));
         Assert.Empty(db.Of(RedisScripts.LegacyRelease));
+        var rearm = Assert.Single(db.Of(RedisScripts.LegacyRearm));
+        Assert.Equal(new[] { Processing, Deadlines }, rearm.Keys);
+        Assert.Equal(1, EnvelopeCodec.Decode((string)rearm.Values[2]!).Attempts);
+        // New deadline: floor(now) + RetryAfter (90 s), measured from the failure; and a fresh token.
+        Assert.Equal("1090", (string)rearm.Values[3]!);
+        Assert.Matches("^[0-9a-f]{32}$", (string)rearm.Values[4]!);
+        Assert.NotEqual((string)rearm.Values[0]!, (string)rearm.Values[4]!);
+    }
+
+    [Theory]
+    [InlineData(RedisFailureAction.Leave)]
+    [InlineData(RedisFailureAction.Release)]
+    public async Task LeaveAndReleaseAreTheSameOnTheLegacyLayoutAndRearmWithTheRetryAfterDelay(RedisFailureAction action)
+    {
+        var db = Reserving(Envelope());
+        var options = new RedisConsumerOptions { OnHandlerFailure = action, RetryAfter = TimeSpan.FromSeconds(30), OnError = (_, _, _) => { } };
+
+        await Consumer(db, Handlers(Boom), options).PollAsync();
+
+        Assert.Equal("1030", (string)Assert.Single(db.Of(RedisScripts.LegacyRearm)).Values[3]!);
+        Assert.Empty(db.Of(RedisScripts.LegacyRelease));
     }
 
     [Fact]
-    public async Task ReleaseOnFailureReturnsTheMessageToReady()
+    public async Task ReleaseDelayBeatsBackoffAndBackoffBeatsRetryAfter()
+    {
+        var withDelay = Reserving(Envelope());
+        await Consumer(withDelay, Handlers(Boom), new RedisConsumerOptions
+        {
+            ReleaseDelay = TimeSpan.FromSeconds(5),
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 20),
+            RetryAfter = TimeSpan.FromSeconds(90),
+            OnError = (_, _, _) => { },
+        }).PollAsync();
+        Assert.Equal("1005", (string)Assert.Single(withDelay.Of(RedisScripts.LegacyRearm)).Values[3]!);
+
+        // d(n) for the counted attempt n = attempts + 1 = 3: 2 * 2^(3-1) = 8 s.
+        var withBackoff = Reserving(Envelope(attempts: 2));
+        await Consumer(withBackoff, Handlers(Boom), new RedisConsumerOptions
+        {
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 2, retryBackoffMultiplier: 2),
+            RetryAfter = TimeSpan.FromSeconds(90),
+            MaxTries = 5,
+            OnError = (_, _, _) => { },
+        }).PollAsync();
+        Assert.Equal("1008", (string)Assert.Single(withBackoff.Of(RedisScripts.LegacyRearm)).Values[3]!);
+    }
+
+    [Fact]
+    public async Task ABackoffThatYieldsZeroFallsThroughToRetryAfterOnTheLegacyLayout()
+    {
+        // Regression: the delay is the first POSITIVE of ReleaseDelay, backoff, RetryAfter. A backoff whose d(n) is 0 (base 0)
+        // is skipped, not taken as "no wait".
+        var db = Reserving(Envelope());
+        await Consumer(db, Handlers(Boom), new RedisConsumerOptions
+        {
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 0),
+            RetryAfter = TimeSpan.FromSeconds(45),
+            OnError = (_, _, _) => { },
+        }).PollAsync();
+
+        Assert.Equal("1045", (string)Assert.Single(db.Of(RedisScripts.LegacyRearm)).Values[3]!);
+        Assert.Empty(db.Of(RedisScripts.LegacyRelease));
+    }
+
+    [Fact]
+    public async Task ABackoffThatYieldsZeroAndNoRetryAfterIsAnImmediateCountedRelease()
     {
         var db = Reserving(Envelope());
-        var options = new RedisConsumerOptions { OnHandlerFailure = RedisFailureAction.Release };
+        await Consumer(db, Handlers(Boom), new RedisConsumerOptions
+        {
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 0),
+            RetryAfter = TimeSpan.Zero,
+            OnError = (_, _, _) => { },
+        }).PollAsync();
 
-        await Consumer(db, Handlers((_, _, _, _) => throw new InvalidOperationException("boom")), options).PollAsync();
+        Assert.Equal(1, EnvelopeCodec.Decode((string)Assert.Single(db.Of(RedisScripts.LegacyRelease)).Values[2]!).Attempts);
+        Assert.Empty(db.Of(RedisScripts.LegacyRearm));
+    }
+
+    [Theory]
+    [InlineData(RedisFailureAction.Leave)]
+    [InlineData(RedisFailureAction.Release)]
+    public async Task WithoutAnyDelayTheCountedBodyGoesStraightBackToReadyNeverParkedForever(RedisFailureAction action)
+    {
+        var db = Reserving(Envelope());
+        var options = new RedisConsumerOptions { OnHandlerFailure = action, RetryAfter = null, OnError = (_, _, _) => { } };
+
+        await Consumer(db, Handlers(Boom), options).PollAsync();
 
         var release = Assert.Single(db.Of(RedisScripts.LegacyRelease));
         Assert.Equal(new[] { Processing, Deadlines, Queue }, release.Keys);
+        Assert.Equal(1, EnvelopeCodec.Decode((string)release.Values[2]!).Attempts);
+        Assert.Empty(db.Of(RedisScripts.LegacyRearm));
         Assert.Empty(db.Of(RedisScripts.LegacyAck));
     }
 
