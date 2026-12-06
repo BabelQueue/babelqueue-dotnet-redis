@@ -104,8 +104,29 @@ Limits of the zset layout:
 - The `__bq_frame` key is forbidden there, so header frames are dropped and **`traceparent` is not
   carried** (the out-of-band propagation below only works on the legacy layout).
 - On Redis Cluster the queue name must carry a hash tag (`{orders}`) so the keys share a slot.
-- A handler that throws leaves the message reserved by default; it returns after `RetryAfter`. Set
-  `OnHandlerFailure = Release` to park it on `:delayed` straight away (attempts + 1).
+- A handler that throws leaves the message reserved by default; it returns after `RetryAfter` (below `MaxTries`). Set
+  `OnHandlerFailure = Release` to park it on `:delayed` for `ReleaseDelay` / the backoff (attempts + 1).
+
+Failing handlers and the DLQ switch (both layouts, ADR-0044):
+
+- A handler that keeps throwing is bounded by `MaxTries` (default **3**, the total number of deliveries). The count
+  is the stored `attempts` + 1: the zset reserve script already adds it; on the legacy layout a failed delivery is
+  kept under its reservation with `attempts` raised by one. The delivery that reaches `MaxTries` is dead-lettered to
+  `DeadLetterKey` with `dead_letter.reason: "failed"` (the handler sees `attempts` 1, 2, 3 on the zset layout and 0, 1, 2
+  on the legacy one).
+- A retry below the cap is **delayed**, so a transient failure does not use up its tries within milliseconds. The delay is
+  the first **positive** of `ReleaseDelay`, `RetryBackoff` (an optional `RetryBackoffPolicy`, `d(n)` for the counted attempt;
+  a zero step is skipped) and, on the legacy layout, `RetryAfter`. Zset: `Release` parks the body on `:delayed` for that delay (none by default); `Leave`
+  waits for `RetryAfter`. Legacy has no delayed set, so for **both** `Leave` and `Release` the reservation is **re-armed**:
+  the element becomes the `attempts + 1` body under a new deadline `floor(now) + delay`, measured from the failure
+  (not from the reserve). With no positive delay at all (`RetryAfter` null or zero, no `ReleaseDelay`, no or zero backoff) the counted body goes
+  straight back on the ready list; it is never parked forever. A crashed worker's reservation is still recovered byte for byte.
+- `DeadLetterEnabled = false` (default `true`) switches the DLQ off for an exhausted message and an unmapped URN. Both
+  become a **terminal drop**: the reservation is acked, nothing is written to the DLQ and exactly one warning is
+  raised through `OnWarning` (standard error when it is not set):
+  `BabelQueue: terminal drop, the dead-letter queue is off: reason=<exhausted|dead_letter_disabled> meta_id=... trace_id=... queue=... attempts=...`.
+  A poison element is **still** dead-lettered (it is written in every configuration). There is no unknown-URN
+  strategy option: the fixed behaviour is `dead_letter`.
 
 Messages that cannot be routed (both layouts):
 
@@ -123,9 +144,8 @@ Messages that cannot be routed (both layouts):
   one, or no `meta` at all) is poison already at reservation (error-handling section 7): it is dead-lettered
   raw in every configuration, `OnError` is **not** invoked for it, `OnWarning` reports
   `poison element moved to the dead-letter list` and `DeadLetterObserver` is told (`reason: poison`).
-- An `OnUnknownUrn` hook takes precedence: it runs, then the message is acked and **not** dead-lettered. There
-  is no switch to turn the Redis DLQ off (a poison element is always dead-lettered too); point `DeadLetterKey`
-  at the queue you want.
+- An `OnUnknownUrn` hook takes precedence: it runs, then the message is acked and **not** dead-lettered.
+  `DeadLetterKey` points the DLQ at the queue you want; `DeadLetterEnabled = false` turns it off (below).
 - Zset layout only: the `:reserved` member is the (re-encoded) job body itself (ADR-0033 section 3), so
   byte-identical elements share **one** reservation. If two workers hold identical copies at the same
   time, the first ack / dead-letter wins and the other finds the reservation gone (`reservation expired`

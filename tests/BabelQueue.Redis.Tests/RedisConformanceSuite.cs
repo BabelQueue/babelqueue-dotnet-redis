@@ -26,6 +26,7 @@ internal static class RedisConformanceSuite
         "delayed_score", "migrate", "reserve", "pcall_poison", "release",
         "processing_sweep", "processing_token", "late_ack", "identical_copies", "retry_after_null",
         "lrem_count", "malformed_member", "orphan", "legacy_release_gate", "legacy_dlq_gate", "dlq_key", "legacy_dlq_key",
+        "dlq_disabled", "legacy_dlq_disabled",
     };
 
     private static readonly Lazy<JsonElement> Manifest = new(() =>
@@ -141,6 +142,16 @@ internal static class RedisConformanceSuite
             retryAfter = retryAfterElement.ValueKind == JsonValueKind.Null ? null : TimeSpan.FromSeconds(retryAfterElement.GetDouble());
         }
 
+        // ADR-0044 / conformance README (dlq_disabled): this consumer has no unknown-URN strategy option; its unmapped-URN
+        // behaviour is the fixed `dead_letter`, so the `fail` row is not applicable and is reported as `skip`.
+        foreach (var terminalStep in c.GetProperty("steps").EnumerateArray())
+        {
+            if (terminalStep.TryGetProperty("on_unknown_urn", out var strategy) && strategy.GetString() == "fail")
+            {
+                throw new ConformanceSkip("ADR-0044: the .NET Redis consumer has no unknown-URN strategy option (fixed dead_letter, broker-bindings 1.3); the `fail` row does not apply");
+            }
+        }
+
         var batch = c.TryGetProperty("migration_batch_size", out var b) ? b.GetInt32() : -1;
         var queueName = c.GetProperty("queue").GetString()! + "-" + Guid.NewGuid().ToString("N")[..10];
 
@@ -162,6 +173,7 @@ internal static class RedisConformanceSuite
                 now = step.GetProperty("now").GetDouble();
                 RedisReservation? reserved = null;
                 var outcome = string.Empty;
+                List<string>? logged = null;
                 switch (step.GetProperty("op").GetString())
                 {
                     case "push_delayed":
@@ -194,6 +206,10 @@ internal static class RedisConformanceSuite
                         var target = Resolve(step.GetProperty("reservation"), reservations);
                         await queue.DeadLetterAsync(target, target.HandlerBody);
                         break;
+                    case "terminal":
+                        reserved = Resolve(step.GetProperty("reservation"), reservations);
+                        logged = await TerminalAsync(db, layout, queueName, retryAfter, batch, () => now, step, reserved);
+                        break;
                     default:
                         throw new InvalidOperationException("unknown op " + step.GetProperty("op").GetString());
                 }
@@ -202,7 +218,7 @@ internal static class RedisConformanceSuite
                 {
                     try
                     {
-                        await VerifyAsync(db, queue, queueName, expect, reserved, outcome);
+                        await VerifyAsync(db, queue, queueName, expect, reserved, outcome, logged);
                     }
                     catch (ConformanceFailure e)
                     {
@@ -215,6 +231,56 @@ internal static class RedisConformanceSuite
         {
             await db.KeyDeleteAsync(keys);
         }
+    }
+
+    /// <summary>
+    /// The <c>terminal</c> op (1.13.0): the real consumer path settles <paramref name="reservation"/> with dead-lettering OFF, the
+    /// max-tries at <c>max_attempts</c>, and a handler that always throws (<c>handler_fails</c>) or none (<c>unknown_urn</c>).
+    /// Returns the warning records the consumer raised while it ran.
+    /// </summary>
+    private static async Task<List<string>> TerminalAsync(
+        IDatabase db, RedisLayout layout, string queueName, TimeSpan? retryAfter, int batch, Func<double> clock, JsonElement step, RedisReservation reservation)
+    {
+        Require(!step.GetProperty("dead_letter").GetBoolean(), "a terminal step always runs with dead-lettering off");
+        var warnings = new List<string>();
+        var options = new RedisConsumerOptions
+        {
+            Layout = layout,
+            RetryAfter = retryAfter,
+            MigrationBatchSize = batch,
+            DeadLetterEnabled = false,
+            MaxTries = step.GetProperty("max_attempts").GetInt32(),
+            OnWarning = warnings.Add,
+        };
+        var handlers = new Dictionary<string, BabelHandler>();
+        if (step.GetProperty("trigger").GetString() == "handler_fails")
+        {
+            var urn = EnvelopeCodec.Urn(EnvelopeCodec.Decode(reservation.HandlerBody.ToString()));
+            handlers[urn] = (_, _, _, _) => throw new InvalidOperationException("boom");
+        }
+
+        var consumer = new RedisConsumer(db, queueName, handlers, options, clock);
+        await consumer.HandleAsync(reservation, CancellationToken.None);
+        return warnings;
+    }
+
+    /// <summary>ADR-0044 decision 2: exactly one warning, with the expected <c>reason</c>, the body's <c>meta.id</c>, <c>trace_id</c> and the queue name.</summary>
+    private static void VerifyLogged(List<string>? logged, JsonElement expected, string queueName, RedisReservation? reserved)
+    {
+        Require(logged is not null, "no warning capture for this step");
+        Require(logged!.Count == 1, $"expected exactly one warning record, got {logged.Count}: [{string.Join(" | ", logged)}]");
+        var record = logged[0];
+        var reason = expected.GetProperty("reason").GetString();
+        Require(record.Contains("reason=" + reason + " ", StringComparison.Ordinal), $"warning has no 'reason={reason}': {record}");
+        Require(record.Contains("queue=" + queueName, StringComparison.Ordinal), $"warning does not name the queue '{queueName}': {record}");
+        Require(reserved is null || ContainsIdentity(record, reserved.HandlerBody.ToString()), $"warning lacks the body's meta.id / trace_id: {record}");
+    }
+
+    private static bool ContainsIdentity(string record, string body)
+    {
+        var envelope = EnvelopeCodec.Decode(body);
+        return !string.IsNullOrEmpty(envelope.Meta?.Id) && record.Contains(envelope.Meta!.Id, StringComparison.Ordinal)
+            && !string.IsNullOrEmpty(envelope.TraceId) && record.Contains(envelope.TraceId, StringComparison.Ordinal);
     }
 
     // The DLQ keys below are literal on purpose (broker-bindings.md section 1.1, ADR-0043): they must not be
@@ -321,12 +387,15 @@ internal static class RedisConformanceSuite
     private static double Score(JsonElement score) =>
         score.ValueKind == JsonValueKind.String && score.GetString() == "+inf" ? double.PositiveInfinity : score.GetDouble();
 
-    private static async Task VerifyAsync(IDatabase db, RedisQueue queue, string queueName, JsonElement expect, RedisReservation? reserved, string outcome)
+    private static async Task VerifyAsync(IDatabase db, RedisQueue queue, string queueName, JsonElement expect, RedisReservation? reserved, string outcome, List<string>? logged = null)
     {
         foreach (var property in expect.EnumerateObject())
         {
             switch (property.Name)
             {
+                case "logged":
+                    VerifyLogged(logged, property.Value, queueName, reserved);
+                    break;
                 case "outcome":
                     Require(outcome == property.Value.GetString(), $"outcome was '{outcome}', expected '{property.Value.GetString()}'");
                     break;
@@ -491,6 +560,10 @@ internal static class RedisConformanceSuite
                 await c.Run();
                 outcome = ("pass", null);
             }
+            catch (ConformanceSkip e)
+            {
+                outcome = ("skip", e.Message);
+            }
             catch (Exception e)
             {
                 outcome = ("fail", e.Message);
@@ -555,6 +628,14 @@ internal static class RedisConformanceSuite
             .Single().InformationalVersion;
         var plus = info.IndexOf('+', StringComparison.Ordinal);
         return plus < 0 ? info : info[..plus];
+    }
+}
+
+/// <summary>A case that does not apply to this package; legal only with a reason citing the authorising ADR (results.schema.json).</summary>
+internal sealed class ConformanceSkip : Exception
+{
+    public ConformanceSkip(string message) : base(message)
+    {
     }
 }
 

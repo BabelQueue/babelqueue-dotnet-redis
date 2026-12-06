@@ -268,10 +268,11 @@ internal sealed class RedisQueue
     /// <summary>
     /// Releases a reservation for redelivery. Zset: one Lua that drops the <c>:reserved</c> member and parks the
     /// SDK-codec body (<c>attempts + 1</c>, everything else preserved) on <c>:delayed</c> at
-    /// <c>floor(now) + ceil(delay)</c>. Legacy: the body goes back to the ready list (no delay, attempts untouched).
-    /// Returns false when the reservation had already expired.
+    /// <c>floor(now) + ceil(delay)</c>. Legacy: the body goes back to the ready list, no delay;
+    /// <paramref name="legacyBody"/> is what is pushed (the consumer passes the element with <c>attempts + 1</c>), the
+    /// original element when it is <c>null</c>. Returns false when the reservation had already expired.
     /// </summary>
-    internal async Task<bool> ReleaseAsync(RedisReservation reservation, TimeSpan delay)
+    internal async Task<bool> ReleaseAsync(RedisReservation reservation, TimeSpan delay, RedisValue? legacyBody = null)
     {
         ArgumentNullException.ThrowIfNull(reservation);
         if (Layout == RedisLayout.Zset)
@@ -286,10 +287,29 @@ internal sealed class RedisQueue
             return (long)done == 1;
         }
 
-        return await EvaluateGateAsync(
+        var result = await EvalAsync(
             RedisScripts.LegacyRelease,
             new RedisKey[] { Processing, Deadlines, Ready },
-            reservation).ConfigureAwait(false);
+            new[] { (RedisValue)reservation.Token, reservation.Reserved, legacyBody ?? reservation.Reserved }).ConfigureAwait(false);
+        return (long)result == 1;
+    }
+
+    /// <summary>
+    /// Legacy layout: re-arms the reservation in place for a retry (broker-bindings 1.7 "A failed handler: counted and
+    /// delayed"). The element is replaced by <paramref name="body"/> (<c>attempts + 1</c>) under a new token and a new deadline
+    /// <c>floor(now) + ceil(delay)</c>, so the sweep returns it after <paramref name="delay"/>. Returns false when the
+    /// reservation had expired (nothing is touched).
+    /// </summary>
+    internal async Task<bool> RearmAsync(RedisReservation reservation, RedisValue body, TimeSpan delay)
+    {
+        ArgumentNullException.ThrowIfNull(reservation);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(delay, TimeSpan.Zero);
+        var deadline = (FloorNow() + (long)Math.Ceiling(delay.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+        var result = await EvalAsync(
+            RedisScripts.LegacyRearm,
+            new RedisKey[] { Processing, Deadlines },
+            new RedisValue[] { reservation.Token, reservation.Reserved, body, deadline, NewToken() }).ConfigureAwait(false);
+        return (long)result == 1;
     }
 
     /// <summary>

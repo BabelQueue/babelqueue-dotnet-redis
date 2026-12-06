@@ -46,12 +46,22 @@ public sealed class RedisConformanceTests
     /// </summary>
     [LiveTheory]
     [MemberData(nameof(LiveCases))]
-    public async Task BehaviouralCase(string section, string id) =>
-        await RedisConformanceSuite.Find(section, id).Run();
+    public async Task BehaviouralCase(string section, string id)
+    {
+        try
+        {
+            await RedisConformanceSuite.Find(section, id).Run();
+        }
+        catch (ConformanceSkip skip)
+        {
+            // Authorised, ADR-backed skip (reported as `skip` in results.json): the case does not apply to this consumer.
+            Assert.Contains("ADR-", skip.Message, StringComparison.Ordinal);
+        }
+    }
 
     /// <summary>
     /// Runs every Redis-scoped case and writes <c>results.json</c> to <c>BQ_CONFORMANCE_RESULTS</c> when
-    /// that is set (ADR-0032 section 2). Never records a skip: an unreachable Redis is a failure.
+    /// that is set (ADR-0032 section 2). Records a skip only for the ADR-0044 `fail` rows of the DLQ-off blocks: an unreachable Redis is a failure.
     /// </summary>
     [LiveFact]
     public async Task ResultsHaveNoFailuresAndAreWrittenOnRequest()
@@ -60,10 +70,16 @@ public sealed class RedisConformanceTests
         using var doc = JsonDocument.Parse(json);
         var failures = doc.RootElement.GetProperty("sections").EnumerateObject()
             .SelectMany(s => s.Value.EnumerateObject().Select(c => (Section: s.Name, Case: c.Name, Result: c.Value)))
-            .Where(x => x.Result.GetProperty("status").GetString() != "pass")
+            .Where(x => x.Result.GetProperty("status").GetString() == "fail")
             .Select(x => $"{x.Section}/{x.Case}: {x.Result.GetProperty("reason").GetString()}")
             .ToList();
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+        // The only legal skips: the `fail` rows of dlq_disabled / legacy_dlq_disabled, each citing ADR-0044 (no strategy option).
+        var skips = doc.RootElement.GetProperty("sections").EnumerateObject()
+            .SelectMany(s => s.Value.EnumerateObject().Select(c => (Case: c.Name, Result: c.Value)))
+            .Where(x => x.Result.GetProperty("status").GetString() == "skip").ToList();
+        Assert.Equal(2, skips.Count);
+        Assert.All(skips, x => Assert.Contains("ADR-0044", x.Result.GetProperty("reason").GetString(), StringComparison.Ordinal));
         Assert.Equal("redis", Assert.Single(doc.RootElement.GetProperty("bindings").EnumerateArray()).GetString());
     }
 

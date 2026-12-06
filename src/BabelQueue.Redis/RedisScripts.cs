@@ -105,11 +105,33 @@ if redis.call('zrem', KEYS[2], ARGV[1] .. ':' .. ARGV[2]) == 1 then
 end
 return 0";
 
-    /// <summary>Legacy release gate: like <see cref="LegacyAck"/>, then push the body back to ready. KEYS = [processing, deadlines, ready].</summary>
+    /// <summary>
+    /// Legacy release gate: like <see cref="LegacyAck"/>, then push the body back to ready. The body is the one the
+    /// consumer chose (the original element, or the same envelope with <c>attempts + 1</c>, ADR-0044 decision 3).
+    /// KEYS = [processing, deadlines, ready]; ARGV = [token, raw, body to push].
+    /// </summary>
     internal const string LegacyRelease = @"
+local member = ARGV[1] .. ':' .. ARGV[2]
+if redis.call('zrem', KEYS[2], member) == 1 then
+  redis.call('lrem', KEYS[1], 1, ARGV[2])
+  redis.call('rpush', KEYS[3], ARGV[3])
+  return 1
+end
+return 0";
+
+    /// <summary>
+    /// Legacy rearm (a failed handler below the cap, ADR-0044 decision 3 and broker-bindings 1.7 "A failed handler: counted and
+    /// delayed"): behind the same gate as <see cref="LegacyAck"/> the old element and its deadline member leave, and the body
+    /// carrying <c>attempts + 1</c> goes to the tail of <c>:processing</c> under a NEW deadline member
+    /// <c>&lt;newToken&gt;:&lt;body&gt;</c> scored <c>floor(now) + delay</c>; the ordinary sweep returns it when that deadline
+    /// passes. KEYS = [processing, deadlines]; ARGV = [token, raw, new body, deadline score, new token]. Returns 1 when
+    /// rearmed, 0 when the reservation had expired.
+    /// </summary>
+    internal const string LegacyRearm = @"
 if redis.call('zrem', KEYS[2], ARGV[1] .. ':' .. ARGV[2]) == 1 then
   redis.call('lrem', KEYS[1], 1, ARGV[2])
-  redis.call('rpush', KEYS[3], ARGV[2])
+  redis.call('rpush', KEYS[1], ARGV[3])
+  redis.call('zadd', KEYS[2], ARGV[4], ARGV[5] .. ':' .. ARGV[3])
   return 1
 end
 return 0";
