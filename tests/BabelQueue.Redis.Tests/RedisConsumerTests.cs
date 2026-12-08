@@ -23,6 +23,7 @@ public sealed class RedisConsumerTests
             .Queue(RedisScripts.LegacyReserve, bodies.Select(ScriptDb.Text).ToArray())
             .On(RedisScripts.LegacyAck, _ => ScriptDb.Integer(1))
             .On(RedisScripts.LegacyRelease, _ => ScriptDb.Integer(1))
+            .On(RedisScripts.LegacyRearm, _ => ScriptDb.Integer(1))
             .On(RedisScripts.LegacyDeadLetter, _ => ScriptDb.Integer(1))
             .On(RedisScripts.LegacySweep, _ => ScriptDb.Integer(0));
 
@@ -152,30 +153,114 @@ public sealed class RedisConsumerTests
         Assert.Equal(4, attempts);
     }
 
+    private static BabelHandler Boom => (_, _, _, _) => throw new InvalidOperationException("boom");
+
     [Fact]
-    public async Task ThrowingHandlerLeavesReservedAndReportsOnError()
+    public async Task ThrowingHandlerRearmsTheReservationWithAttemptsPlusOneAndReportsOnError()
     {
         var db = Reserving(Envelope());
         Exception? captured = null;
         var options = new RedisConsumerOptions { OnError = (e, _, _) => captured = e };
 
-        await Consumer(db, Handlers((_, _, _, _) => throw new InvalidOperationException("boom")), options).PollAsync();
+        await Consumer(db, Handlers(Boom), options).PollAsync();
 
         Assert.IsType<InvalidOperationException>(captured);
         Assert.Empty(db.Of(RedisScripts.LegacyAck));
         Assert.Empty(db.Of(RedisScripts.LegacyRelease));
+        var rearm = Assert.Single(db.Of(RedisScripts.LegacyRearm));
+        Assert.Equal(new[] { Processing, Deadlines }, rearm.Keys);
+        Assert.Equal(1, EnvelopeCodec.Decode((string)rearm.Values[2]!).Attempts);
+        // New deadline: floor(now) + RetryAfter (90 s), measured from the failure; and a fresh token.
+        Assert.Equal("1090", (string)rearm.Values[3]!);
+        Assert.Matches("^[0-9a-f]{32}$", (string)rearm.Values[4]!);
+        Assert.NotEqual((string)rearm.Values[0]!, (string)rearm.Values[4]!);
+    }
+
+    [Theory]
+    [InlineData(RedisFailureAction.Leave)]
+    [InlineData(RedisFailureAction.Release)]
+    public async Task LeaveAndReleaseAreTheSameOnTheLegacyLayoutAndRearmWithTheRetryAfterDelay(RedisFailureAction action)
+    {
+        var db = Reserving(Envelope());
+        var options = new RedisConsumerOptions { OnHandlerFailure = action, RetryAfter = TimeSpan.FromSeconds(30), OnError = (_, _, _) => { } };
+
+        await Consumer(db, Handlers(Boom), options).PollAsync();
+
+        Assert.Equal("1030", (string)Assert.Single(db.Of(RedisScripts.LegacyRearm)).Values[3]!);
+        Assert.Empty(db.Of(RedisScripts.LegacyRelease));
     }
 
     [Fact]
-    public async Task ReleaseOnFailureReturnsTheMessageToReady()
+    public async Task ReleaseDelayBeatsBackoffAndBackoffBeatsRetryAfter()
+    {
+        var withDelay = Reserving(Envelope());
+        await Consumer(withDelay, Handlers(Boom), new RedisConsumerOptions
+        {
+            ReleaseDelay = TimeSpan.FromSeconds(5),
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 20),
+            RetryAfter = TimeSpan.FromSeconds(90),
+            OnError = (_, _, _) => { },
+        }).PollAsync();
+        Assert.Equal("1005", (string)Assert.Single(withDelay.Of(RedisScripts.LegacyRearm)).Values[3]!);
+
+        // d(n) for the counted attempt n = attempts + 1 = 3: 2 * 2^(3-1) = 8 s.
+        var withBackoff = Reserving(Envelope(attempts: 2));
+        await Consumer(withBackoff, Handlers(Boom), new RedisConsumerOptions
+        {
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 2, retryBackoffMultiplier: 2),
+            RetryAfter = TimeSpan.FromSeconds(90),
+            MaxTries = 5,
+            OnError = (_, _, _) => { },
+        }).PollAsync();
+        Assert.Equal("1008", (string)Assert.Single(withBackoff.Of(RedisScripts.LegacyRearm)).Values[3]!);
+    }
+
+    [Fact]
+    public async Task ABackoffThatYieldsZeroFallsThroughToRetryAfterOnTheLegacyLayout()
+    {
+        // Regression: the delay is the first POSITIVE of ReleaseDelay, backoff, RetryAfter. A backoff whose d(n) is 0 (base 0)
+        // is skipped, not taken as "no wait".
+        var db = Reserving(Envelope());
+        await Consumer(db, Handlers(Boom), new RedisConsumerOptions
+        {
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 0),
+            RetryAfter = TimeSpan.FromSeconds(45),
+            OnError = (_, _, _) => { },
+        }).PollAsync();
+
+        Assert.Equal("1045", (string)Assert.Single(db.Of(RedisScripts.LegacyRearm)).Values[3]!);
+        Assert.Empty(db.Of(RedisScripts.LegacyRelease));
+    }
+
+    [Fact]
+    public async Task ABackoffThatYieldsZeroAndNoRetryAfterIsAnImmediateCountedRelease()
     {
         var db = Reserving(Envelope());
-        var options = new RedisConsumerOptions { OnHandlerFailure = RedisFailureAction.Release };
+        await Consumer(db, Handlers(Boom), new RedisConsumerOptions
+        {
+            RetryBackoff = new RetryBackoffPolicy(retryBackoff: 0),
+            RetryAfter = TimeSpan.Zero,
+            OnError = (_, _, _) => { },
+        }).PollAsync();
 
-        await Consumer(db, Handlers((_, _, _, _) => throw new InvalidOperationException("boom")), options).PollAsync();
+        Assert.Equal(1, EnvelopeCodec.Decode((string)Assert.Single(db.Of(RedisScripts.LegacyRelease)).Values[2]!).Attempts);
+        Assert.Empty(db.Of(RedisScripts.LegacyRearm));
+    }
+
+    [Theory]
+    [InlineData(RedisFailureAction.Leave)]
+    [InlineData(RedisFailureAction.Release)]
+    public async Task WithoutAnyDelayTheCountedBodyGoesStraightBackToReadyNeverParkedForever(RedisFailureAction action)
+    {
+        var db = Reserving(Envelope());
+        var options = new RedisConsumerOptions { OnHandlerFailure = action, RetryAfter = null, OnError = (_, _, _) => { } };
+
+        await Consumer(db, Handlers(Boom), options).PollAsync();
 
         var release = Assert.Single(db.Of(RedisScripts.LegacyRelease));
         Assert.Equal(new[] { Processing, Deadlines, Queue }, release.Keys);
+        Assert.Equal(1, EnvelopeCodec.Decode((string)release.Values[2]!).Attempts);
+        Assert.Empty(db.Of(RedisScripts.LegacyRearm));
         Assert.Empty(db.Of(RedisScripts.LegacyAck));
     }
 
@@ -199,6 +284,130 @@ public sealed class RedisConsumerTests
         Assert.Matches("^[0-9a-f]{32}$", (string)dlq.Values[0]!);
         Assert.Empty(db.Of(RedisScripts.LegacyAck));
         Assert.Equal(new[] { "non-conformant envelope moved to the dead-letter list" }, warnings);
+    }
+
+
+    // ADR-0045: a lone UTF-16 surrogate escape in any string or member name is poison. System.Text.Json cannot materialise it, so
+    // Decode used to throw out of PollAsync (the QA S1/S2 blocker); the message stayed reserved and the loop died.
+    internal static readonly string[] LoneSurrogateBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"\\ud800\":1},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\\udc00\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t\\ud800x\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"\\ud800\":1}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":[{\"k\":\"\\udc00\"}]}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"x\":\"\\ud800\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"timestamp\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"urn\":\"\\ud800\"}",
+    };
+
+    public static IEnumerable<object[]> LoneSurrogateCases() => LoneSurrogateBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(LoneSurrogateCases))]
+    public async Task LoneSurrogateBodyIsPoisonNeverReachesTheHandlerAndIsDeadLetteredInTheWrapperUnchanged(string body)
+    {
+        var db = Reserving(body);
+        var called = false;
+        Exception? captured = null;
+        var warnings = new List<string>();
+        var options = new RedisConsumerOptions { OnError = (e, _, _) => captured = e, OnWarning = warnings.Add };
+
+        var polled = await Consumer(db, Handlers((_, _, _, _) => { called = true; return Task.CompletedTask; }), options).PollAsync();
+
+        Assert.Equal(1, polled);
+        Assert.False(called);
+        Assert.IsType<BabelQueueException>(captured);
+        Assert.DoesNotContain("..", captured!.Message, StringComparison.Ordinal);
+        var dlq = Assert.Single(db.Of(RedisScripts.LegacyDeadLetter));
+        Assert.Equal(new[] { Processing, Deadlines, "orders.dlq" }, dlq.Keys);
+        Assert.Equal(body, (string)dlq.Values[1]!);
+        using (var doc = JsonDocument.Parse((string)dlq.Values[2]!))
+        {
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString());
+            Assert.False(doc.RootElement.TryGetProperty("raw_encoding", out _));
+        }
+        AssertPoisonBlock((string)dlq.Values[2]!);
+        Assert.Empty(db.Of(RedisScripts.LegacyAck));
+        Assert.Empty(db.Of(RedisScripts.LegacyRelease));
+        Assert.Empty(db.Of(RedisScripts.LegacyRearm));
+        Assert.Equal(new[] { "poison element moved to the dead-letter list" }, warnings);
+    }
+
+    // Behaviour change (MINOR): the core BodyVerdict (the contract's identity_verdict rules, conformance) also rejects a known member of the
+    // wrong JSON type. These bodies decode and pass Accepts, so they used to reach the handler; the contract calls them poison.
+    public static readonly string[] ContractPoisonBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":\"1\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":1.0}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"created_at\":\"2026-12-06T00:00:00Z\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"queue\":5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":5}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":{\"failed_at\":1.5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"n\":1e400},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":5,\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+    };
+
+    public static IEnumerable<object[]> ContractPoisonCases() => ContractPoisonBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(ContractPoisonCases))]
+    public async Task ABodyTheContractCallsPoisonIsPoisonEvenThoughTheCodecAcceptsIt(string body)
+    {
+        Assert.True(EnvelopeCodec.Accepts(EnvelopeCodec.Decode(body)), "premise: the codec accepts it, so only the body verdict can reject it");
+        var db = Reserving(body);
+        var called = false;
+        Exception? captured = null;
+        var options = new RedisConsumerOptions { OnError = (e, _, _) => captured = e, OnWarning = _ => { } };
+
+        await Consumer(db, Handlers((_, _, _, _) => { called = true; return Task.CompletedTask; }), options).PollAsync();
+
+        Assert.False(called);
+        Assert.IsType<BabelQueueException>(captured);
+        Assert.DoesNotContain("..", captured!.Message, StringComparison.Ordinal);
+        var dlq = Assert.Single(db.Of(RedisScripts.LegacyDeadLetter));
+        Assert.Equal(body, (string)dlq.Values[1]!);
+        if (body.Contains("\"dead_letter\"", StringComparison.Ordinal))
+        {
+            using var doc = JsonDocument.Parse((string)dlq.Values[2]!);
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString()); // // ADR-0035 section 1: a strict JSON object without a top-level dead_letter member is spliced byte for byte, any other body is wrapped
+        }
+        else
+        {
+            AssertSpliced(body, (string)dlq.Values[2]!);
+        }
+
+        AssertPoisonBlock((string)dlq.Values[2]!);
+    }
+
+    [Fact]
+    public async Task LoneSurrogateBodyIsStillDeadLetteredWithTheDeadLetterOffAndTheNextMessageIsHandled()
+    {
+        var db = Reserving(LoneSurrogateBodies[0], Envelope());
+        var handled = 0;
+        var options = new RedisConsumerOptions { DeadLetterEnabled = false, OnError = (_, _, _) => { }, OnWarning = _ => { } };
+
+        var polled = await Consumer(db, Handlers((_, _, _, _) => { handled++; return Task.CompletedTask; }), options).PollAsync();
+
+        Assert.Equal(2, polled);
+        Assert.Equal(1, handled);
+        Assert.Single(db.Of(RedisScripts.LegacyDeadLetter));
+        Assert.Single(db.Of(RedisScripts.LegacyAck));
+    }
+
+    [Fact]
+    public async Task ValidSurrogatePairBodyIsNotPoison()
+    {
+        const string body = "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud83d\\ude00\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}";
+        var db = Reserving(body);
+        var called = false;
+
+        await Consumer(db, Handlers((_, _, _, _) => { called = true; return Task.CompletedTask; })).PollAsync();
+
+        Assert.True(called);
+        Assert.Empty(db.Of(RedisScripts.LegacyDeadLetter));
     }
 
     [Fact]

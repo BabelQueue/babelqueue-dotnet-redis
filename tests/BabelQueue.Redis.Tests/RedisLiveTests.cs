@@ -51,6 +51,13 @@ public sealed class RedisLiveTests : IDisposable
         return new RedisConsumer(_db, _queue, handlers, options, Clock);
     }
 
+    /// <summary>
+    /// A legacy consumer that reserves one element and never settles it (a worker that died): the reservation stays held until its
+    /// deadline. Returns whether something was reserved. (A throwing handler is not a crash: since ADR-0044 it counts an attempt.)
+    /// </summary>
+    private async Task<int> HoldAsync(TimeSpan? retryAfter)
+        => await new RedisQueue(_db, _queue, RedisLayout.Legacy, RedisQueue.DefaultKeyPrefix, ":processing", retryAfter, -1, Clock).ReserveAsync() is null ? 0 : 1;
+
     private RedisPublisher ZsetPublisher() => new(_db, _queue, new RedisPublisherOptions { Layout = RedisLayout.Zset }, Clock);
 
     private static Dictionary<string, BabelHandler> Collect(List<(Envelope Env, string Raw)> into)
@@ -376,8 +383,7 @@ public sealed class RedisLiveTests : IDisposable
     {
         var raw = Body();
         await _db.ListRightPushAsync(_queue, raw);
-        var dying = Legacy(Failing(), o => { o.RetryAfter = TimeSpan.FromSeconds(60); o.OnError = (_, _, _) => { }; });
-        await dying.PollAsync();
+        await HoldAsync(TimeSpan.FromSeconds(60));
         Assert.Equal(1, await _db.ListLengthAsync(_queue + ":processing"));
 
         _now += 61;
@@ -407,7 +413,6 @@ public sealed class RedisLiveTests : IDisposable
         var raw = Body();
         await _db.ListRightPushAsync(_queue, raw);
         var warnings = new List<string>();
-        var redelivered = Legacy(Failing(), o => { o.RetryAfter = TimeSpan.FromSeconds(60); o.OnError = (_, _, _) => { }; });
         var consumer = Legacy(
             new Dictionary<string, BabelHandler>
             {
@@ -416,7 +421,7 @@ public sealed class RedisLiveTests : IDisposable
                     // A's reservation expires while its handler is still running: another worker's sweep returns
                     // the element to the ready list and B reserves it (and holds it).
                     _now += 61;
-                    Assert.Equal(1, await redelivered.PollAsync());
+                    Assert.Equal(1, await HoldAsync(TimeSpan.FromSeconds(60)));
                 },
             },
             o => { o.RetryAfter = TimeSpan.FromSeconds(60); o.OnWarning = warnings.Add; });
@@ -447,7 +452,6 @@ public sealed class RedisLiveTests : IDisposable
         var raw = Body();
         await _db.ListRightPushAsync(_queue, new RedisValue[] { raw, raw });
         var warnings = new List<string>();
-        var holder = Legacy(Failing(), o => { o.RetryAfter = TimeSpan.FromSeconds(60); o.OnError = (_, _, _) => { }; });
         var nested = new List<int>();
         var acker = Legacy(
             new Dictionary<string, BabelHandler>
@@ -455,7 +459,7 @@ public sealed class RedisLiveTests : IDisposable
                 [Urn] = async (_, _, _, _) =>
                 {
                     // The identical second copy is reserved (and held) while this reservation is still open.
-                    nested.Add(await holder.PollAsync());
+                    nested.Add(await HoldAsync(TimeSpan.FromSeconds(60)));
                     Assert.Equal(2, await _db.SortedSetLengthAsync(_queue + ":processing:deadlines"));
                 },
             },
@@ -484,12 +488,12 @@ public sealed class RedisLiveTests : IDisposable
         // A finite reservation held by another (sweeping) worker...
         var foreign = Body(extra: "\"tag\":\"foreign\"");
         await _db.ListRightPushAsync(_queue, foreign);
-        await Legacy(Failing(), o => { o.RetryAfter = TimeSpan.FromSeconds(60); o.OnError = (_, _, _) => { }; }).PollAsync();
+        await HoldAsync(TimeSpan.FromSeconds(60));
 
         // ...and one reserved by a RetryAfter=null consumer, which uses an infinite score.
         var own = Body(extra: "\"tag\":\"own\"");
         await _db.ListRightPushAsync(_queue, own);
-        await Legacy(Failing(), o => { o.RetryAfter = null; o.OnError = (_, _, _) => { }; }).PollAsync();
+        await HoldAsync(null);
         var members = await _db.SortedSetRangeByRankWithScoresAsync(_queue + ":processing:deadlines");
         Assert.Equal(2, members.Length);
         Assert.Single(members, m => double.IsPositiveInfinity(m.Score));
@@ -529,7 +533,7 @@ public sealed class RedisLiveTests : IDisposable
     public async Task LegacyReservationTokensAre32LowercaseHex()
     {
         await _db.ListRightPushAsync(_queue, Body());
-        await Legacy(Failing(), o => { o.RetryAfter = TimeSpan.FromSeconds(60); o.OnError = (_, _, _) => { }; }).PollAsync();
+        await HoldAsync(TimeSpan.FromSeconds(60));
 
         var member = (string)(await _db.SortedSetRangeByRankAsync(_queue + ":processing:deadlines")).Single()!;
 
