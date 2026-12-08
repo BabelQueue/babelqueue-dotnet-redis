@@ -202,6 +202,49 @@ public sealed class RedisTerminalDropTests : IDisposable
         Assert.Equal(0, await NothingLeftAsync(layout));
     }
 
+    [LiveTheory]
+    [InlineData(RedisLayout.Zset, true)]
+    [InlineData(RedisLayout.Zset, false)]
+    [InlineData(RedisLayout.Legacy, true)]
+    [InlineData(RedisLayout.Legacy, false)]
+    public async Task ALoneSurrogateBodyIsPoisonDeadLetteredUnchangedInEveryConfigurationAndTheLoopSurvives(RedisLayout layout, bool deadLetterEnabled)
+    {
+        // ADR-0045 (QA S1/S2): System.Text.Json cannot materialise a lone surrogate escape; Decode used to throw out of PollAsync
+        // and strand the reservation. The next message in the queue must still be handled.
+        foreach (var body in RedisConsumerTests.LoneSurrogateBodies)
+        {
+            await _db.ListRightPushAsync(ReadyKey(layout), body);
+            if (layout == RedisLayout.Zset)
+            {
+                await _db.ListRightPushAsync("queues:" + _queue + ":notify", "1");
+            }
+
+            var handled = 0;
+            var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _, _) => { handled++; return Task.CompletedTask; } };
+            var consumer = Consumer(layout, handlers, o => o.DeadLetterEnabled = deadLetterEnabled);
+
+            Assert.Equal(1, await consumer.PollAsync());
+
+            Assert.Equal(0, handled);
+            var record = Assert.Single(await _db.ListRangeAsync(DlqKey(layout)));
+            using (var doc = System.Text.Json.JsonDocument.Parse((string)record!))
+            {
+                Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString());
+                Assert.False(doc.RootElement.TryGetProperty("raw_encoding", out _));
+                Assert.Equal("poison", doc.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+            }
+
+            Assert.Equal(0, await NothingLeftAsync(layout));
+            await _db.KeyDeleteAsync(DlqKey(layout));
+        }
+
+        await PushAsync(layout, Body());
+        var after = 0;
+        var next = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _, _) => { after++; return Task.CompletedTask; } };
+        Assert.Equal(1, await Consumer(layout, next, o => o.DeadLetterEnabled = deadLetterEnabled).PollAsync());
+        Assert.Equal(1, after);
+    }
+
     [LiveFact]
     public async Task LegacyReleaseWithoutARetryAfterKeepsTheHeaderFrameAndTheUnknownKeysAndOnlyRaisesAttempts()
     {

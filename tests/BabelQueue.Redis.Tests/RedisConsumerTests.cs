@@ -286,6 +286,130 @@ public sealed class RedisConsumerTests
         Assert.Equal(new[] { "non-conformant envelope moved to the dead-letter list" }, warnings);
     }
 
+
+    // ADR-0045: a lone UTF-16 surrogate escape in any string or member name is poison. System.Text.Json cannot materialise it, so
+    // Decode used to throw out of PollAsync (the QA S1/S2 blocker); the message stayed reserved and the loop died.
+    internal static readonly string[] LoneSurrogateBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"\\ud800\":1},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\\udc00\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t\\ud800x\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"\\ud800\":1}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":[{\"k\":\"\\udc00\"}]}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"x\":\"\\ud800\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"timestamp\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"urn\":\"\\ud800\"}",
+    };
+
+    public static IEnumerable<object[]> LoneSurrogateCases() => LoneSurrogateBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(LoneSurrogateCases))]
+    public async Task LoneSurrogateBodyIsPoisonNeverReachesTheHandlerAndIsDeadLetteredInTheWrapperUnchanged(string body)
+    {
+        var db = Reserving(body);
+        var called = false;
+        Exception? captured = null;
+        var warnings = new List<string>();
+        var options = new RedisConsumerOptions { OnError = (e, _, _) => captured = e, OnWarning = warnings.Add };
+
+        var polled = await Consumer(db, Handlers((_, _, _, _) => { called = true; return Task.CompletedTask; }), options).PollAsync();
+
+        Assert.Equal(1, polled);
+        Assert.False(called);
+        Assert.IsType<BabelQueueException>(captured);
+        Assert.DoesNotContain("..", captured!.Message, StringComparison.Ordinal);
+        var dlq = Assert.Single(db.Of(RedisScripts.LegacyDeadLetter));
+        Assert.Equal(new[] { Processing, Deadlines, "orders.dlq" }, dlq.Keys);
+        Assert.Equal(body, (string)dlq.Values[1]!);
+        using (var doc = JsonDocument.Parse((string)dlq.Values[2]!))
+        {
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString());
+            Assert.False(doc.RootElement.TryGetProperty("raw_encoding", out _));
+        }
+        AssertPoisonBlock((string)dlq.Values[2]!);
+        Assert.Empty(db.Of(RedisScripts.LegacyAck));
+        Assert.Empty(db.Of(RedisScripts.LegacyRelease));
+        Assert.Empty(db.Of(RedisScripts.LegacyRearm));
+        Assert.Equal(new[] { "poison element moved to the dead-letter list" }, warnings);
+    }
+
+    // Behaviour change (MINOR): the core BodyVerdict (the contract's identity_verdict rules, conformance) also rejects a known member of the
+    // wrong JSON type. These bodies decode and pass Accepts, so they used to reach the handler; the contract calls them poison.
+    public static readonly string[] ContractPoisonBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":\"1\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":1.0}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"created_at\":\"2026-12-06T00:00:00Z\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"queue\":5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":5}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":{\"failed_at\":1.5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"n\":1e400},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":5,\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+    };
+
+    public static IEnumerable<object[]> ContractPoisonCases() => ContractPoisonBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(ContractPoisonCases))]
+    public async Task ABodyTheContractCallsPoisonIsPoisonEvenThoughTheCodecAcceptsIt(string body)
+    {
+        Assert.True(EnvelopeCodec.Accepts(EnvelopeCodec.Decode(body)), "premise: the codec accepts it, so only the body verdict can reject it");
+        var db = Reserving(body);
+        var called = false;
+        Exception? captured = null;
+        var options = new RedisConsumerOptions { OnError = (e, _, _) => captured = e, OnWarning = _ => { } };
+
+        await Consumer(db, Handlers((_, _, _, _) => { called = true; return Task.CompletedTask; }), options).PollAsync();
+
+        Assert.False(called);
+        Assert.IsType<BabelQueueException>(captured);
+        Assert.DoesNotContain("..", captured!.Message, StringComparison.Ordinal);
+        var dlq = Assert.Single(db.Of(RedisScripts.LegacyDeadLetter));
+        Assert.Equal(body, (string)dlq.Values[1]!);
+        if (body.Contains("\"dead_letter\"", StringComparison.Ordinal))
+        {
+            using var doc = JsonDocument.Parse((string)dlq.Values[2]!);
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString()); // // ADR-0035 section 1: a strict JSON object without a top-level dead_letter member is spliced byte for byte, any other body is wrapped
+        }
+        else
+        {
+            AssertSpliced(body, (string)dlq.Values[2]!);
+        }
+
+        AssertPoisonBlock((string)dlq.Values[2]!);
+    }
+
+    [Fact]
+    public async Task LoneSurrogateBodyIsStillDeadLetteredWithTheDeadLetterOffAndTheNextMessageIsHandled()
+    {
+        var db = Reserving(LoneSurrogateBodies[0], Envelope());
+        var handled = 0;
+        var options = new RedisConsumerOptions { DeadLetterEnabled = false, OnError = (_, _, _) => { }, OnWarning = _ => { } };
+
+        var polled = await Consumer(db, Handlers((_, _, _, _) => { handled++; return Task.CompletedTask; }), options).PollAsync();
+
+        Assert.Equal(2, polled);
+        Assert.Equal(1, handled);
+        Assert.Single(db.Of(RedisScripts.LegacyDeadLetter));
+        Assert.Single(db.Of(RedisScripts.LegacyAck));
+    }
+
+    [Fact]
+    public async Task ValidSurrogatePairBodyIsNotPoison()
+    {
+        const string body = "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud83d\\ude00\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}";
+        var db = Reserving(body);
+        var called = false;
+
+        await Consumer(db, Handlers((_, _, _, _) => { called = true; return Task.CompletedTask; })).PollAsync();
+
+        Assert.True(called);
+        Assert.Empty(db.Of(RedisScripts.LegacyDeadLetter));
+    }
+
     [Fact]
     public async Task DecodableEnvelopeWithInvalidUtf8IsPoisonNeverDeliveredAndDeadLetteredInTheBase64Wrapper()
     {

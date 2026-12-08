@@ -176,6 +176,52 @@ public sealed class RedisZsetTests
         Assert.Empty(db.SortedAdds);
     }
 
+    [Theory]
+    [MemberData(nameof(RedisConsumerTests.LoneSurrogateCases), MemberType = typeof(RedisConsumerTests))]
+    public async Task LoneSurrogateBodyIsPoisonNeverReachesTheHandlerAndIsDeadLetteredInTheWrapperUnchanged(string body)
+    {
+        // ADR-0045: even when the pop script answers a decodable delivery, the C# decoder cannot carry the body.
+        var db = Reserving(Delivered(body, body + " "));
+        var called = false;
+
+        var polled = await Consumer(db, (_, _, _, _) => { called = true; return Task.CompletedTask; }, Zset(o => o.OnError = (_, _, _) => { })).PollAsync();
+
+        Assert.Equal(1, polled);
+        Assert.False(called);
+        var dlq = Assert.Single(db.Of(RedisScripts.ZsetDeadLetter));
+        using (var doc = JsonDocument.Parse((string)dlq.Values[1]!))
+        {
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString());
+            Assert.False(doc.RootElement.TryGetProperty("raw_encoding", out _));
+        }
+        RedisConsumerTests.AssertPoisonBlock((string)dlq.Values[1]!, "orders");
+        Assert.Empty(db.Of(RedisScripts.ZsetRelease));
+    }
+
+    [Theory]
+    [MemberData(nameof(RedisConsumerTests.ContractPoisonCases), MemberType = typeof(RedisConsumerTests))]
+    public async Task ABodyTheContractCallsPoisonIsPoisonEvenThoughTheCodecAcceptsIt(string body)
+    {
+        var db = Reserving(Delivered(body, body + " "));
+        var called = false;
+
+        await Consumer(db, (_, _, _, _) => { called = true; return Task.CompletedTask; }, Zset(o => o.OnError = (_, _, _) => { })).PollAsync();
+
+        Assert.False(called);
+        var dlq = Assert.Single(db.Of(RedisScripts.ZsetDeadLetter));
+        if (body.Contains("\"dead_letter\"", StringComparison.Ordinal))
+        {
+            using var doc = JsonDocument.Parse((string)dlq.Values[1]!);
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString()); // // ADR-0035 section 1: a strict JSON object without a top-level dead_letter member is spliced byte for byte, any other body is wrapped
+        }
+        else
+        {
+            RedisConsumerTests.AssertSpliced(body, (string)dlq.Values[1]!);
+        }
+
+        RedisConsumerTests.AssertPoisonBlock((string)dlq.Values[1]!, "orders");
+    }
+
     [Fact]
     public async Task PoisonWhoseReservationExpiredWarnsInsteadOfWriting()
     {

@@ -183,7 +183,22 @@ public sealed class RedisConsumer
             headers = new Dictionary<string, string>();
         }
 
-        var envelope = EnvelopeCodec.Decode(body);
+        Envelope envelope;
+        try
+        {
+            envelope = EnvelopeCodec.Decode(body);
+        }
+        catch (InvalidOperationException error)
+        {
+            // ADR-0045: System.Text.Json cannot materialise a lone UTF-16 surrogate escape (e.g. "\ud800") in a string Decode reads and
+            // lets the exception escape, which would end the consume loop with the reservation still held.
+            await DeadLetterRejectedBodyAsync(
+                reservation,
+                body,
+                new BabelQueueException(RejectedBodyMessage("a string holds a lone UTF-16 surrogate escape"), error)).ConfigureAwait(false);
+            return;
+        }
+
         if (_engine.Layout == RedisLayout.Zset)
         {
             envelope = envelope with { Attempts = reservation.Attempts };
@@ -203,6 +218,19 @@ public sealed class RedisConsumer
                 "non-conformant envelope moved to the dead-letter list",
                 "poison",
                 string.Empty).ConfigureAwait(false);
+            return;
+        }
+
+        // ADR-0045 decision 1: a lone surrogate escape ANYWHERE in the body is poison, also where Decode does not read it (an unknown
+        // or forbidden member, a `urn` alias next to a `job`). The core's body verdict reads every string and member name; it is
+        // consulted only for a body Decode accepted, as every other poison body was already rejected above.
+        if (BodyVerdict.Classify(body) is { IsPoison: true } verdict)
+        {
+            await DeadLetterRejectedBodyAsync(
+                reservation,
+                body,
+                new BabelQueueException(RejectedBodyMessage(verdict.Cause ?? "poison body")),
+                envelope).ConfigureAwait(false);
             return;
         }
 
@@ -423,6 +451,23 @@ public sealed class RedisConsumer
         {
             Console.Error.WriteLine(record);
         }
+    }
+
+    private static string RejectedBodyMessage(string cause) => "Rejected a BabelQueue body from Redis: " + (cause.EndsWith('.') ? cause : cause + ".");
+
+    /// <summary>
+    /// A body the consumer rejects before any handler (ADR-0045): <see cref="RedisConsumerOptions.OnError"/> is told, then the body is
+    /// dead-lettered unchanged in the ADR-0035 record, like every poison element (also with the dead-letter list off, ADR-0037 decision 5).
+    /// </summary>
+    private async Task DeadLetterRejectedBodyAsync(RedisReservation reservation, string body, Exception cause, Envelope? envelope = null)
+    {
+        _options.OnError?.Invoke(cause, envelope ?? new Envelope(null, null, null, null, 0, null), body);
+        await DeadLetterAsync(
+            reservation,
+            PoisonRecordFor(reservation, Encoding.UTF8.GetBytes(body)),
+            "poison element moved to the dead-letter list",
+            "poison",
+            string.Empty).ConfigureAwait(false);
     }
 
     private Task DeadLetterPoisonAsync(RedisReservation reservation)

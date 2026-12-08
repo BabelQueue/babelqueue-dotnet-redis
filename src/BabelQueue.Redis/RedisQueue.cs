@@ -226,8 +226,10 @@ internal sealed class RedisQueue
                 && version.TryGetInt32(out var value)
                 && value == EnvelopeCodec.SchemaVersion;
         }
-        catch (JsonException)
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
         {
+            // InvalidOperationException: a member name or value holding a lone UTF-16 surrogate escape cannot be read (ADR-0045);
+            // the element is poison, never a crash of the reserve.
             return false;
         }
     }

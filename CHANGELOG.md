@@ -9,6 +9,16 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-08
+
+### Fixed
+
+- **A lone UTF-16 surrogate escape anywhere in a body is poison and no longer crashes the consumer (ADR-0045).** A body with an unpaired surrogate escape (`"\ud800"`) in any string or member name, wherever it sits (`data`, `job`, `trace_id`, `meta`, an unknown or forbidden member such as `timestamp`, a `urn` alias next to a `job`, inside a nested array), is poison. Where `EnvelopeCodec.Decode` reads the string it threw an `InvalidOperationException` that `RedisConsumer.HandleAsync` did not catch: `PollAsync` / `RunAsync` died, the message stayed on `:processing` and the next start recovered and crashed on it again. Where Decode does not read it (an unknown or forbidden member, a `urn` next to a `job`) the body was handed to the handler. The consumer now also asks the core `BodyVerdict` (which reads every string and member name) for a body Decode accepted. Poison on both layouts: the handler is never called, `OnError` is told, and the body is dead-lettered unchanged in the ADR-0035 wrapper (`raw` is the body text, no `raw_encoding`, `dead_letter.reason: "poison"`), also with `DeadLetterEnabled = false` (a poison element is dead-lettered in every configuration, ADR-0037 decision 5). The zset reserve's `meta.schema_version` read no longer throws on such an element either. The loop continues with the next message. A valid surrogate pair is still delivered. Nothing changes on the wire (`schema_version` stays `1`); no new `BabelQueue.Core` requirement (`BodyVerdict` ships in 1.14.0).
+
+### Changed
+
+- **Bodies the contract classifies as poison are now poison (behaviour change, hence a MINOR).** Besides the lone surrogate rule above, the consumer now applies the core `BodyVerdict` (the `identity_verdict` rules of ADR-0036 decision 4, locked by the conformance suite) to every body `EnvelopeCodec.Decode` accepts. A body that used to reach the handler but that the contract calls poison is now poison and takes the poison route: the handler is never called and the body is dead-lettered unchanged (spliced byte for byte, or wrapped when it has a top-level `dead_letter` member; ADR-0035), also with `DeadLetterEnabled = false` (ADR-0037 decision 5). Concretely: a known member of the wrong JSON type (`attempts` as a string or a non-integer number, `"1"` or `1.0`; `meta.created_at` as a string such as an ISO date; `meta.queue` as a number; `dead_letter` that is not an object or `dead_letter.failed_at` that is not an integer), a number in `data` that is not a finite double (`1e400`), and a repeated known member with a wrongly typed occurrence (`"trace_id":5` before `"trace_id":"t"`). A producer that writes these members loosely will find its messages in the dead-letter path after the upgrade instead of in the handler; fix the producer. The Kafka transport already behaved this way.
+
 ## [1.5.0] - 2026-12-05
 
 Implements ADR-0044 (the DLQ-off fate) for the Redis consumer. The envelope stays at `schema_version: 1`; nothing changes on the wire and no new `BabelQueue.Core` requirement.
