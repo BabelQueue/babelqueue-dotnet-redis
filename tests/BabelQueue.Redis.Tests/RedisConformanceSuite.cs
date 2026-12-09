@@ -26,7 +26,7 @@ internal static class RedisConformanceSuite
         "delayed_score", "migrate", "reserve", "pcall_poison", "release",
         "processing_sweep", "processing_token", "late_ack", "identical_copies", "retry_after_null",
         "lrem_count", "malformed_member", "orphan", "legacy_release_gate", "legacy_dlq_gate", "dlq_key", "legacy_dlq_key",
-        "dlq_disabled", "legacy_dlq_disabled",
+        "dlq_disabled", "legacy_dlq_disabled", "legacy_retry_delay",
     };
 
     private static readonly Lazy<JsonElement> Manifest = new(() =>
@@ -210,6 +210,10 @@ internal static class RedisConformanceSuite
                         reserved = Resolve(step.GetProperty("reservation"), reservations);
                         logged = await TerminalAsync(db, layout, queueName, retryAfter, batch, () => now, step, reserved);
                         break;
+                    case "retry":
+                        reserved = Resolve(step.GetProperty("reservation"), reservations);
+                        await RetryAsync(db, layout, queueName, retryAfter, batch, () => now, step, reserved);
+                        break;
                     default:
                         throw new InvalidOperationException("unknown op " + step.GetProperty("op").GetString());
                 }
@@ -262,6 +266,46 @@ internal static class RedisConformanceSuite
         var consumer = new RedisConsumer(db, queueName, handlers, options, clock);
         await consumer.HandleAsync(reservation, CancellationToken.None);
         return warnings;
+    }
+
+    /// <summary>
+    /// The <c>retry</c> op (1.14.0): the real consumer path settles <paramref name="reservation"/> after a handler failure BELOW the
+    /// cap (<c>max_attempts</c>), with the clock pinned to the step's <c>now</c>. <c>backoff</c> is a fixed base delay (multiplier 1,
+    /// no jitter, no cap), <c>release_delay</c> is <see cref="RedisConsumerOptions.ReleaseDelay"/>; dead-lettering stays at its default.
+    /// </summary>
+    private static async Task RetryAsync(
+        IDatabase db, RedisLayout layout, string queueName, TimeSpan? retryAfter, int batch, Func<double> clock, JsonElement step, RedisReservation reservation)
+    {
+        var options = new RedisConsumerOptions
+        {
+            Layout = layout,
+            RetryAfter = retryAfter,
+            MigrationBatchSize = batch,
+            MaxTries = step.GetProperty("max_attempts").GetInt32(),
+        };
+        if (step.TryGetProperty("release_delay", out var releaseDelay))
+        {
+            options.ReleaseDelay = TimeSpan.FromSeconds(releaseDelay.GetDouble());
+        }
+
+        if (step.TryGetProperty("backoff", out var backoff) && backoff.GetDouble() > 0)
+        {
+            options.RetryBackoff = new RetryBackoffPolicy(retryBackoff: backoff.GetDouble());
+        }
+
+        var handlers = new Dictionary<string, BabelHandler>();
+        var trigger = step.GetProperty("trigger").GetString();
+        if (trigger == "handler_fails")
+        {
+            var urn = EnvelopeCodec.Urn(EnvelopeCodec.Decode(reservation.HandlerBody.ToString()));
+            handlers[urn] = (_, _, _, _) => throw new InvalidOperationException("boom");
+        }
+        else
+        {
+            Require(trigger == "unknown_urn", $"unknown retry trigger '{trigger}'");
+        }
+
+        await new RedisConsumer(db, queueName, handlers, options, clock).HandleAsync(reservation, CancellationToken.None);
     }
 
     /// <summary>ADR-0044 decision 2: exactly one warning, with the expected <c>reason</c>, the body's <c>meta.id</c>, <c>trace_id</c> and the queue name.</summary>
@@ -411,6 +455,12 @@ internal static class RedisConformanceSuite
                 case "processing":
                     SameList(await ListAsync(db, queue.Processing), property.Value, "processing");
                     break;
+                case "ready_json":
+                    SameJsonList(await ListAsync(db, queue.Ready), property.Value, "ready");
+                    break;
+                case "processing_json":
+                    SameJsonList(await ListAsync(db, queue.Processing), property.Value, "processing");
+                    break;
                 case "ready_count":
                     Require(await db.ListLengthAsync(queue.Ready) == property.Value.GetInt64(), $"ready length {await db.ListLengthAsync(queue.Ready)}");
                     break;
@@ -460,6 +510,30 @@ internal static class RedisConformanceSuite
         Require(want.SequenceEqual(actual), $"{what}: expected [{string.Join(", ", want)}] got [{string.Join(", ", actual)}]");
     }
 
+    // Since 1.14.0: bodies the SDK encodes itself are compared as parsed JSON, in list order.
+    private static void SameJsonList(List<string> actual, JsonElement expected, string what)
+    {
+        var want = expected.EnumerateArray().ToList();
+        Require(want.Count == actual.Count, $"{what}: expected {want.Count} item(s), found {actual.Count} [{string.Join(", ", actual)}]");
+        for (var i = 0; i < want.Count; i++)
+        {
+            Require(ParsesTo(actual[i], want[i]), $"{what}[{i}]: expected JSON {want[i].GetRawText()}, got {actual[i]}");
+        }
+    }
+
+    private static bool ParsesTo(string text, JsonElement expected)
+    {
+        try
+        {
+            using var actual = JsonDocument.Parse(text);
+            return JsonEqual(expected, actual.RootElement);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     private static async Task SameSortedAsync(IDatabase db, string key, JsonElement expected, string what)
     {
         var actual = (await db.SortedSetRangeByRankWithScoresAsync(key)).Select(e => ((string)e.Element!, e.Score)).ToList();
@@ -499,8 +573,13 @@ internal static class RedisConformanceSuite
         }
 
         var token = item.GetProperty("token").GetString()!;
-        var raw = item.GetProperty("raw").GetString()!;
-        if (member.Length < 34 || member[32] != ':' || member[33..] != raw)
+        if (member.Length < 34 || member[32] != ':')
+        {
+            return false;
+        }
+
+        // `raw_json` (1.14.0): the raw part is compared as parsed JSON; `raw`: byte for byte.
+        if (item.TryGetProperty("raw_json", out var rawJson) ? !ParsesTo(member[33..], rawJson) : member[33..] != item.GetProperty("raw").GetString()!)
         {
             return false;
         }
