@@ -9,6 +9,10 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Changed
+
+- **Conformance suite 1.14.0.** The vendored suite moves from 1.13.0 to 1.14.0 and the runner implements its additions: the `retry` op with the `processing_json` / `ready_json` / `raw_json` expectations (block `redis_layout.legacy_retry_delay`, 12 cases: a handler failure below the cap is counted and re-armed with the first positive of `ReleaseDelay`, `RetryBackoff` and `RetryAfter`, or released at once when none is) and the `notify: 0` expectation on the 14 `pcall_poison` cases. The package already behaved this way, so no source change: the run is 92 pass, 3 skip (the `fail` unknown-URN rows, ADR-0044: the consumer has no strategy option). Test-only change; nothing on the wire changes.
+
 ## [1.6.0] - 2026-12-08
 
 ### Fixed

@@ -74,11 +74,11 @@ public sealed class RedisConformanceTests
             .Select(x => $"{x.Section}/{x.Case}: {x.Result.GetProperty("reason").GetString()}")
             .ToList();
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
-        // The only legal skips: the `fail` rows of dlq_disabled / legacy_dlq_disabled, each citing ADR-0044 (no strategy option).
+        // The only legal skips: the `fail` rows of dlq_disabled / legacy_dlq_disabled / legacy_retry_delay, each citing ADR-0044 (no strategy option).
         var skips = doc.RootElement.GetProperty("sections").EnumerateObject()
             .SelectMany(s => s.Value.EnumerateObject().Select(c => (Case: c.Name, Result: c.Value)))
             .Where(x => x.Result.GetProperty("status").GetString() == "skip").ToList();
-        Assert.Equal(2, skips.Count);
+        Assert.Equal(3, skips.Count);
         Assert.All(skips, x => Assert.Contains("ADR-0044", x.Result.GetProperty("reason").GetString(), StringComparison.Ordinal));
         Assert.Equal("redis", Assert.Single(doc.RootElement.GetProperty("bindings").EnumerateArray()).GetString());
     }
