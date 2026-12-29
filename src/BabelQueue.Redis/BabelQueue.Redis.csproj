@@ -16,16 +16,16 @@
 
     <!-- NuGet package metadata -->
     <PackageId>BabelQueue.Redis</PackageId>
-    <Version>1.6.0</Version>
+    <Version>1.6.1</Version>
     <Authors>Muhammet Şafak</Authors>
     <Company>BabelQueue</Company>
-    <Description>Redis transport for BabelQueue — a canonical-envelope publisher and a URN-routed consumer over StackExchange.Redis (the reliable-queue list pattern), on the framework-agnostic core.</Description>
+    <Description>BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Redis transport for .NET.</Description>
     <PackageProjectUrl>https://babelqueue.com</PackageProjectUrl>
     <RepositoryUrl>https://github.com/BabelQueue/babelqueue-dotnet-redis</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageTags>babelqueue;redis;queue;polyglot;messaging</PackageTags>
+    <PackageTags>babelqueue;queue;message-queue;polyglot;cross-language;interoperability;message-envelope;json;messaging;microservices;dotnet;redis</PackageTags>
     <Copyright>Copyright (c) 2026 Muhammet Şafak</Copyright>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
